@@ -44,6 +44,10 @@ func PostDelivery(c *gin.Context) {
 		return
 	}
 
+	if refuseDocID(c, &newDeliveries.Id) {
+		return
+	}
+
 	// A cancelled order isn't delivered.
 	if newDeliveries.OrderId != nil && itemRefused(c, db, *newDeliveries.OrderId) {
 		return
@@ -59,7 +63,9 @@ func PostDelivery(c *gin.Context) {
 
 	results := db.Create(&newDeliveries)
 	if results.Error != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "A delivery with this ID already exists"})
+		// Two requests can both pass the precheck; the primary key then lets
+		// only one in.
+		createError(c, results.Error, "A delivery with this ID already exists")
 		return
 	}
 	c.JSON(201, newDeliveries)
@@ -91,7 +97,10 @@ func UpdateDelivery(c *gin.Context) {
 	}
 
 	newId := existing.Id
-	if _, ok := raw["id"]; ok && body.Id != "" {
+	if _, ok := raw["id"]; ok && body.Id != "" && body.Id != existing.Id {
+		if refuseDocID(c, &body.Id) {
+			return
+		}
 		newId = body.Id
 	}
 	if newId != existing.Id {

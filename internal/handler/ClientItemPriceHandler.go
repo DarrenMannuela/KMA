@@ -66,6 +66,10 @@ func PostClientItemPrice(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
 	}
+	if msg := priceError(newPrice.Price); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
 
 	var item dto.ClientItem
 	if err := db.Where("id = ?", newPrice.ClientItemId).First(&item).Error; err != nil {
@@ -125,6 +129,10 @@ func UpdateClientItemPrice(c *gin.Context) {
 		updates["year"] = body.Year
 	}
 	if _, ok := raw["price"]; ok {
+		if msg := priceError(body.Price); msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+			return
+		}
 		updates["price"] = body.Price
 	}
 	if _, ok := raw["effective_date"]; ok {

@@ -39,6 +39,14 @@ func PostInvoice(c *gin.Context) {
 		return
 	}
 
+	if refuseDocID(c, &newInvoice.Id) {
+		return
+	}
+	if msg := invoiceMoneyError(newInvoice.DownPayment, newInvoice.Discount); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
+
 	// As PostOrders: a precheck for the common "same suggested number" case;
 	// a create failure after it is treated as the simultaneous case.
 	var conflict dto.Invoice
@@ -56,7 +64,9 @@ func PostInvoice(c *gin.Context) {
 
 	result := db.Create(&newInvoice)
 	if result.Error != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "An invoice with this ID already exists"})
+		// Two requests can both pass the precheck; the primary key then lets
+		// only one in.
+		createError(c, result.Error, "An invoice with this ID already exists")
 		return
 	}
 	c.JSON(201, newInvoice)
@@ -87,8 +97,15 @@ func UpdateInvoice(c *gin.Context) {
 	}
 
 	newId := existing.Id
-	if _, ok := raw["id"]; ok && body.Id != "" {
+	if _, ok := raw["id"]; ok && body.Id != "" && body.Id != existing.Id {
+		if refuseDocID(c, &body.Id) {
+			return
+		}
 		newId = body.Id
+	}
+	if msg := invoiceMoneyError(body.DownPayment, body.Discount); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
 	}
 	if newId != existing.Id {
 		var conflict dto.Invoice

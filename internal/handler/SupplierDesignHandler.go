@@ -215,14 +215,15 @@ func DeleteSupplierDesign(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Design not found"})
 		return
 	}
+	if err := db.Delete(&existing).Error; err != nil {
+		dbError(c, err)
+		return
+	}
+	// The photo goes once the row is gone, never before.
 	if existing.PhotoPath != nil {
 		if path, ok := designPhotoFile(*existing.PhotoPath); ok {
 			os.Remove(path)
 		}
-	}
-	if err := db.Delete(&existing).Error; err != nil {
-		dbError(c, err)
-		return
 	}
 	c.Status(http.StatusNoContent)
 }

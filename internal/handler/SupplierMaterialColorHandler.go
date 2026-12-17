@@ -72,7 +72,7 @@ func PostSupplierMaterialColor(c *gin.Context) {
 	}
 
 	if result := db.Create(&newItem); result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed — this material may already have a colour with this code"})
+		createError(c, result.Error, "This material already has a colour with this code")
 		return
 	}
 	c.JSON(http.StatusCreated, newItem)

@@ -43,6 +43,10 @@ func PostBuktiKasHeader(c *gin.Context) {
 		return
 	}
 
+	if refuseDocID(c, &header.Id) {
+		return
+	}
+
 	// Same pattern as PostFinanceHeader — Bukti Kas IDs ("01/BK/KMA/26")
 	// are also client-suggested sequential numbers, so they're exposed to
 	// the identical race.
@@ -53,7 +57,7 @@ func PostBuktiKasHeader(c *gin.Context) {
 	}
 
 	if err := db.Create(&header).Error; err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "A Bukti Kas header with this ID already exists"})
+		createError(c, err, "A Bukti Kas header with this ID already exists")
 		return
 	}
 
@@ -85,7 +89,10 @@ func UpdateBuktiKasHeader(c *gin.Context) {
 	}
 
 	newId := existing.Id
-	if _, ok := raw["id"]; ok && body.Id != "" {
+	if _, ok := raw["id"]; ok && body.Id != "" && body.Id != existing.Id {
+		if refuseDocID(c, &body.Id) {
+			return
+		}
 		newId = body.Id
 	}
 	if newId != existing.Id {

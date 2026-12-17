@@ -30,6 +30,12 @@ func main() {
 	handler.Connect()
 
 	r := gin.Default()
+	// The largest thing anyone sends is a 20MB catalogue PDF (nginx allows
+	// 25MB); anything bigger is refused before it's read into memory.
+	r.Use(func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 25<<20)
+		c.Next()
+	})
 
 	// The OpenAPI spec, for the Swagger UI below.
 	r.StaticFile("/docs/kma.yaml", "api/kma.yaml")
@@ -38,6 +44,15 @@ func main() {
 	// like the API: they're client-confidential.
 	uploads := r.Group("/uploads")
 	uploads.Use(mw.RequireAuth())
+	// A photo's address carries ?v=<when it was uploaded>, and a new upload
+	// gets a new one, so a browser can keep each for good instead of asking
+	// again on every catalogue view. private: never in a shared cache.
+	uploads.Use(func(c *gin.Context) {
+		if c.Query("v") != "" {
+			c.Header("Cache-Control", "private, max-age=31536000, immutable")
+		}
+		c.Next()
+	})
 	uploads.Static("/", "./uploads")
 
 	// 2. Swagger UI Route

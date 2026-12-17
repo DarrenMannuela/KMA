@@ -3,8 +3,10 @@ package handler
 import (
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 
+	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,4 +26,175 @@ func dbError(c *gin.Context, err error) {
 func bindError(c *gin.Context, err error) {
 	log.Printf("bind error: %v", err)
 	c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request data"})
+}
+
+// isUniqueViolation says whether err is SQLite refusing a duplicate key (a
+// primary key or a unique index), as opposed to any other failure.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "PRIMARY KEY constraint failed")
+}
+
+// isForeignKeyViolation says whether err is SQLite refusing a link to a row
+// that doesn't exist (an order's client, a line's Kas Bon…).
+func isForeignKeyViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
+}
+
+// createError answers a failed insert: 409 with dupMsg for a duplicate key,
+// 400 for a link to something that doesn't exist, 500 otherwise. Before,
+// every failure read as "already exists", which sent people hunting for a
+// duplicate that wasn't there.
+func createError(c *gin.Context, err error, dupMsg string) {
+	switch {
+	case isUniqueViolation(err):
+		c.JSON(http.StatusConflict, gin.H{"error": dupMsg})
+	case isForeignKeyViolation(err):
+		log.Printf("create refused, missing link: %v", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "It points at a record that no longer exists. Refresh the page and try again."})
+	default:
+		dbError(c, err)
+	}
+}
+
+// ── Guard rails on what people type ─────────────────────────────────────────
+
+// A document number (order, invoice, delivery, Kas Bon, Bukti Kas) goes into
+// web addresses and file names, so it keeps to characters that survive both:
+// a "%" in one made its page impossible to open, since the address decoded
+// it twice. Every number KMA has used fits ("001/KMA/26", "DUMMY-INV-02/KMA/26").
+var docIDPattern = regexp.MustCompile(`^[A-Za-z0-9./_()-]([A-Za-z0-9 ./_()-]*[A-Za-z0-9./_()-])?$`)
+
+const maxDocIDLen = 40
+
+const badDocIDMsg = "A document number can only use letters, digits, spaces and . / _ ( ) -, up to 40 characters"
+
+// docIDError is the message to show for an unusable document number, or "".
+func docIDError(id string) string {
+	if len(id) == 0 || len(id) > maxDocIDLen || !docIDPattern.MatchString(id) {
+		return badDocIDMsg
+	}
+	return ""
+}
+
+// refuseDocID trims the number in place (a stray space is the usual slip),
+// then answers 400 for an unusable one and reports whether it did.
+func refuseDocID(c *gin.Context, id *string) bool {
+	*id = strings.TrimSpace(*id)
+	if msg := docIDError(*id); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return true
+	}
+	return false
+}
+
+// Limits that keep every sum exact in the browser (JavaScript counts
+// exactly only up to 9 007 199 254 740 991) and catch a slip of the
+// keyboard before it reaches an invoice: an item's price times its
+// quantity stays under 10^15.
+const (
+	maxQty       = 1_000_000
+	maxUnitPrice = 1_000_000_000   // Rp 1 miliar a piece or a metre
+	maxAmount    = 100_000_000_000 // Rp 100 miliar on one cost or receipt line
+)
+
+const (
+	badQtyMsg     = "Quantity must be between 1 and 1,000,000"
+	badMeasureMsg = "Quantity must be more than 0 and at most 1,000,000"
+	badPriceMsg   = "Price must be between 0 and 1,000,000,000"
+	badAmountMsg  = "Amount must be between 0 and 100,000,000,000"
+	badMoneyMsg   = "Down payment and discount must be between 0 and 100,000,000,000"
+)
+
+// firstError is the first non-empty message.
+func firstError(msgs ...string) string {
+	for _, m := range msgs {
+		if m != "" {
+			return m
+		}
+	}
+	return ""
+}
+
+func qtyError(n int) string {
+	if n < 1 || n > maxQty {
+		return badQtyMsg
+	}
+	return ""
+}
+
+func measureError(n float64) string {
+	if !(n > 0) || n > maxQty {
+		return badMeasureMsg
+	}
+	return ""
+}
+
+func priceError(n int64) string {
+	if n < 0 || n > maxUnitPrice {
+		return badPriceMsg
+	}
+	return ""
+}
+
+func amountError(n int64) string {
+	if n < 0 || n > maxAmount {
+		return badAmountMsg
+	}
+	return ""
+}
+
+// invoiceMoneyError checks an invoice's down payment and discount, when sent.
+func invoiceMoneyError(downPayment, discount *int64) string {
+	for _, v := range []*int64{downPayment, discount} {
+		if v != nil && (*v < 0 || *v > maxAmount) {
+			return badMoneyMsg
+		}
+	}
+	return ""
+}
+
+// lineError checks a Kas Bon or Bukti Kas line's numbers: a production line
+// is a quantity at a unit price, an operation or Bukti Kas line one amount.
+func lineError(line any) string {
+	switch l := line.(type) {
+	case *dto.ProductionItem:
+		return firstError(measureError(l.Amount), priceError(l.Price))
+	case *dto.OperationItem:
+		return amountError(l.Price)
+	case *dto.BuktiKasItem:
+		return amountError(l.Price)
+	}
+	return ""
+}
+
+// patchValueError checks the price and amount a patch would set on a line
+// of the given model.
+func patchValueError(model any, updates map[string]interface{}) string {
+	_, production := model.(*dto.ProductionItem)
+	if p, ok := updates["price"].(int64); ok {
+		if production {
+			if msg := priceError(p); msg != "" {
+				return msg
+			}
+		} else if msg := amountError(p); msg != "" {
+			return msg
+		}
+	}
+	if a, ok := updates["amount"].(float64); ok && production {
+		return measureError(a)
+	}
+	return ""
+}
+
+// refuseLine answers 400 for a line whose numbers are out of range.
+func refuseLine(c *gin.Context, line any) bool {
+	if msg := lineError(line); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return true
+	}
+	return false
 }

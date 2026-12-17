@@ -65,7 +65,7 @@ func PostSupplierMaterial(c *gin.Context) {
 	}
 
 	if result := db.Create(&newItem); result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed — this supplier may already have a material with this name"})
+		createError(c, result.Error, "This supplier already has a material with this name and brand")
 		return
 	}
 	c.JSON(http.StatusCreated, newItem)

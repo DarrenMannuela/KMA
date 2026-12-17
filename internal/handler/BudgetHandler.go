@@ -166,6 +166,9 @@ func PostRecurringMonth(c *gin.Context) {
 		return
 	}
 	req.HeaderId = strings.TrimSpace(req.HeaderId)
+	if refuseDocID(c, &req.HeaderId) {
+		return
+	}
 	if !monthPattern.MatchString(req.Month) || req.HeaderId == "" || !strings.HasPrefix(req.Date, req.Month) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "month (2026-10), header_id and a date in that month are required"})
 		return

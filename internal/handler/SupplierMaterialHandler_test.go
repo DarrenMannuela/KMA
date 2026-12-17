@@ -46,8 +46,8 @@ func TestSupplierMaterialCatalogue(t *testing.T) {
 	matId := itoa(uint(mat.Id))
 
 	// Duplicate (supplier_id, name, brand) is rejected.
-	if w := callOn(t, r, http.MethodPost, "/supplier-material", `{"supplier_id": `+sid+`, "name": "TEST DRILL", "brand": "ACME"}`); w.Code != http.StatusInternalServerError {
-		t.Errorf("duplicate material: %d, want 500", w.Code)
+	if w := callOn(t, r, http.MethodPost, "/supplier-material", `{"supplier_id": `+sid+`, "name": "TEST DRILL", "brand": "ACME"}`); w.Code != http.StatusConflict {
+		t.Errorf("duplicate material: %d, want 409", w.Code)
 	}
 
 	// The same name under a DIFFERENT brand is a different material, not a
@@ -92,8 +92,8 @@ func TestSupplierMaterialCatalogue(t *testing.T) {
 	}
 
 	// Duplicate (material, code) is rejected.
-	if w := callOn(t, r, http.MethodPost, "/supplier-material-color", `{"supplier_material_id": `+matId+`, "code": "01", "hex": "#000"}`); w.Code != http.StatusInternalServerError {
-		t.Errorf("duplicate colour: %d, want 500", w.Code)
+	if w := callOn(t, r, http.MethodPost, "/supplier-material-color", `{"supplier_material_id": `+matId+`, "code": "01", "hex": "#000"}`); w.Code != http.StatusConflict {
+		t.Errorf("duplicate colour: %d, want 409", w.Code)
 	}
 
 	// The grouped endpoint — what the frontend's live picker loads.

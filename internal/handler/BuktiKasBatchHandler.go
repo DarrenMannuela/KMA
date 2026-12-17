@@ -77,6 +77,7 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 	touched := map[string]bool{}
 	// Invoices whose payment may have changed: set paid / unpaid at the end.
 	invoices := map[string]bool{}
+	needBuktiKasHeader := cachedCheck(needBuktiKasHeader)
 
 	for _, h := range b.NewHeaders {
 		if err := createBuktiKasHeader(tx, h, true, res); err != nil {
@@ -113,6 +114,9 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 	for _, item := range b.ItemCreate {
 		if err := needBuktiKasHeader(tx, item.HeaderId); err != nil {
 			return err
+		}
+		if msg := lineError(&item); msg != "" {
+			return badBatch("%s", msg)
 		}
 		item.Header = dto.BuktiKasHeader{}
 		if item.InvoiceId != nil && *item.InvoiceId != "" {
@@ -186,7 +190,9 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 	// merely because a reparent moved its last line elsewhere.
 	for id := range touched {
 		var n int64
-		tx.Model(&dto.BuktiKasItem{}).Where("header_id = ?", id).Count(&n)
+		if err := tx.Model(&dto.BuktiKasItem{}).Where("header_id = ?", id).Count(&n).Error; err != nil {
+			return err
+		}
 		if n > 0 {
 			continue
 		}
@@ -206,6 +212,9 @@ func createBuktiKasHeader(tx *gorm.DB, h dto.BuktiKasHeader, mustBeNew bool, res
 	h.Id = strings.TrimSpace(h.Id)
 	if h.Id == "" {
 		return badBatch("A Bukti Kas needs an ID")
+	}
+	if msg := docIDError(h.Id); msg != "" {
+		return badBatch("%s", msg)
 	}
 	var existing dto.BuktiKasHeader
 	if tx.Where("id = ?", h.Id).First(&existing).Error == nil {

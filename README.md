@@ -69,6 +69,16 @@ to precheck for collisions and every update anchors its `WHERE` to the
 *old* id (see comments in the handlers; this was the source of a few
 now-fixed silent-no-op bugs where a rename would update zero rows).
 
+**How the database is opened** (`internal/handler/Connection.go`): a pool of
+4 connections in WAL mode, so a page's parallel reads run side by side
+instead of one after another, while SQLite still lets one write in at a
+time. Transactions take the write lock when they begin (`_txlock=immediate`)
+and a write waits up to 5s for it (`_busy_timeout`), so two saves at once
+queue rather than failing as "database is locked". `_synchronous=NORMAL`
+(safe with WAL) saves a disk flush per commit. Only queries slower than
+500ms, and real errors, are logged. Gin runs in release mode in the image
+(`GIN_MODE=release`).
+
 ## API
 
 Base path `/api/v1`, one route group per entity (see `cmd/server/main.go`
@@ -87,6 +97,8 @@ so a partial update never zeroes out the rest of the row.
   or delete, header date/description edits. All or nothing; the response
   carries every changed or deleted row as it was, which is what the
   frontend's undo sends back. A Kas Bon left without lines is removed.
+  Each Kas Bon and supplier a batch names is checked once, not once per
+  line, so a pasted sheet of hundreds of lines saves in a few queries.
 - `POST /api/v1/client-catalogue/batch` — changes to one client's
   catalogue in one transaction: items found by name and size or added
   (with their prices), prices set or removed for a year, items removed.
@@ -120,7 +132,8 @@ so a partial update never zeroes out the rest of the row.
   /api/v1/invoice` for a cancelled order is refused with `409`.
 - Items and invoices stay in line: `POST`/`PATCH`/`DELETE /api/v1/item` recompute
   the order's invoices (total, `down_payment`, `remaining`, `ar_receivable`)
-  in the same request. Items of a cancelled order can't be changed, and a
+  in the same transaction as the item change, so a failure part way never
+  leaves an invoice total that disagrees with its items. Items of a cancelled order can't be changed, and a
   delivery can't be made for one (`409`).
 - A Bukti Kas line can carry `invoice_id`: that invoice is then `paid`, with
   `paid_date` the Bukti Kas date (the earliest, if several lines pay it).
@@ -159,7 +172,38 @@ so a partial update never zeroes out the rest of the row.
   posting a month twice adds nothing).
 - `/docs/kma.yaml` + `/swagger/*` — OpenAPI spec and Swagger UI.
 - `/uploads/client-items/*` — catalogue photos, gated by the same
-  `RequireAuth` as the API itself (not a public static folder).
+  `RequireAuth` as the API itself (not a public static folder). A photo
+  address carries `?v=<upload time>`, and those answers are sent with
+  `Cache-Control: private, max-age=31536000, immutable`: a replaced photo
+  gets a new address, so the browser never re-asks for one it has. A
+  client-item photo (`POST /client-item/:id/photo`) is checked by what it
+  contains, like design photos and catalogue files: a renamed or damaged
+  file is a `400` saying what to do. Deleting an item, design or document
+  removes its file only after its row is gone.
+- **Errors on create.** A `POST` that collides with an existing number or
+  unique name answers `409` (the frontend's "take the next number" retry
+  relies on it); one that links to something missing (a deleted client, say)
+  answers `400`; anything else is a `500`, logged on the server. Before, every
+  failed create read as "already exists".
+- **Error messages are English;** the frontend shows each in the app's
+  language by looking it up word for word in
+  `KMA-Frontend/src/i18n/locales/{en,id}/server-errors.json` (unlisted ones
+  show in English). A new or reworded message needs its line in both files.
+- **Guard rails on what's typed** (`internal/handler/helper.go`). A document
+  number (order, invoice, delivery, Kas Bon, Bukti Kas) is trimmed and may
+  only use letters, digits, spaces and `. / _ ( ) -`, up to 40 characters:
+  it goes into web addresses and file names, and a `%` in one made its page
+  impossible to open. An order item's quantity is 1 to 1,000,000 and its
+  price 0 to 1,000,000,000, and its `sub_total` is always worked out here as
+  quantity × price (whatever the request says), so an invoice total can't
+  drift from its items. A production line's quantity is above 0 and at most
+  1,000,000 at a price of 0 to 1,000,000,000; an operation or Bukti Kas line
+  is 0 to 100,000,000,000; a catalogue price 0 to 1,000,000,000; an invoice's
+  down payment and discount 0 to 100,000,000,000. Under these limits every
+  sum stays exact in the browser. Anything outside is a `400` saying the
+  rule; a batch with one bad line saves nothing.
+- **Request size.** Every request body is capped at 25MB (nginx's own limit),
+  so an oversized one is refused before it's read into memory.
 
 ## Auth
 

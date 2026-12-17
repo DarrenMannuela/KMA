@@ -44,6 +44,10 @@ func PostOrders(c *gin.Context) {
 		return
 	}
 
+	if refuseDocID(c, &newOrder.Id) {
+		return
+	}
+
 	// Precheck: two clients suggesting the same next number get a 409, not a 500.
 	var conflict dto.Orders
 	if err := db.Where("id = ?", newOrder.Id).First(&conflict).Error; err == nil {
@@ -53,9 +57,9 @@ func PostOrders(c *gin.Context) {
 
 	results := db.Create(&newOrder)
 	if results.Error != nil {
-		// Two requests can both pass the precheck; the primary key then lets only one
-		// in, and any create failure here is treated as that collision.
-		c.JSON(http.StatusConflict, gin.H{"error": "An order with this ID already exists"})
+		// Two requests can both pass the precheck; the primary key then lets
+		// only one in.
+		createError(c, results.Error, "An order with this ID already exists")
 		return
 	}
 	c.JSON(201, newOrder)
@@ -87,7 +91,10 @@ func UpdateOrders(c *gin.Context) {
 	}
 
 	newId := existing.Id
-	if _, ok := raw["id"]; ok && body.Id != "" {
+	if _, ok := raw["id"]; ok && body.Id != "" && body.Id != existing.Id {
+		if refuseDocID(c, &body.Id) {
+			return
+		}
 		newId = body.Id
 	}
 

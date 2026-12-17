@@ -69,6 +69,9 @@ func PostOperationItem(c *gin.Context) {
 		return
 	}
 
+	if refuseLine(c, &item) {
+		return
+	}
 	if err := db.Create(&item).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed"})
 		return
@@ -101,6 +104,9 @@ func UpdateOperationItem(c *gin.Context) {
 	// a client-sent "id" would otherwise redirect Save()'s WHERE clause
 	// and silently no-op instead of updating this row.
 	existing.Id = originalId
+	if refuseLine(c, &existing) {
+		return
+	}
 
 	if err := db.Save(&existing).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Update failed"})

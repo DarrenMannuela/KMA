@@ -72,7 +72,7 @@ func PostClientItem(c *gin.Context) {
 	newItem.PhotoPath = nil
 
 	if result := db.Create(&newItem); result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed — this client may already have an item with this name/size"})
+		createError(c, result.Error, "This client already has an item with this name and size")
 		return
 	}
 	c.JSON(201, newItem)
@@ -136,18 +136,24 @@ func DeleteClientItem(c *gin.Context) {
 	db := Connect()
 
 	var existing dto.ClientItem
-	if err := db.Where("id = ?", id).First(&existing).Error; err == nil && existing.PhotoPath != nil {
-		removePhotoFile(*existing.PhotoPath)
+	if err := db.Where("id = ?", id).First(&existing).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Client item not found"})
+		return
 	}
 
 	result := db.Where("id = ?", id).Delete(&dto.ClientItem{})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Delete failed"})
+		dbError(c, result.Error)
 		return
 	}
 	if result.RowsAffected == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Client item not found"})
 		return
+	}
+	// The photo goes once the row is gone, so a failed delete never leaves
+	// an item pointing at a missing file.
+	if existing.PhotoPath != nil {
+		removePhotoFile(*existing.PhotoPath)
 	}
 	c.Status(http.StatusNoContent)
 }
@@ -213,6 +219,12 @@ func UploadClientItemPhoto(c *gin.Context) {
 	ext := strings.ToLower(filepath.Ext(file.Filename))
 	if !allowedPhotoExt[ext] {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Unsupported file type — use jpg, jpeg, or png"})
+		return
+	}
+	// What it contains, not just its name: a real JPG or PNG that opens
+	// fully, as design photos and catalogue documents are checked.
+	if err := checkDocumentFile(file, ext); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 

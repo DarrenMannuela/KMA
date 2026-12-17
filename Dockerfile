@@ -19,6 +19,9 @@ RUN apk add --no-cache sqlite-libs
 
 WORKDIR /app
 
+# Gin's release mode: no debug route dump at start, and less work per request.
+ENV GIN_MODE=release
+
 COPY --from=builder /app/kma-server .
 COPY --from=builder /app/api ./api
 

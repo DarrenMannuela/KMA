@@ -211,7 +211,7 @@ func UploadSupplierDocument(c *gin.Context) {
 	c.JSON(http.StatusOK, doc)
 }
 
-// DeleteSupplierDocument removes one document — its file, then its row.
+// DeleteSupplierDocument removes one document — its row, then its file.
 func DeleteSupplierDocument(c *gin.Context) {
 	id := c.Param("id")
 	db := Connect()
@@ -222,13 +222,13 @@ func DeleteSupplierDocument(c *gin.Context) {
 		return
 	}
 
-	if path, ok := documentFilePath(doc.FilePath); ok {
-		os.Remove(path)
-	}
-
 	if err := db.Delete(&doc).Error; err != nil {
 		dbError(c, err)
 		return
+	}
+	// The file goes once the row is gone, never before.
+	if path, ok := documentFilePath(doc.FilePath); ok {
+		os.Remove(path)
 	}
 	c.Status(http.StatusNoContent)
 }

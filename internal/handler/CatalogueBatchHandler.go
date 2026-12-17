@@ -120,6 +120,9 @@ func applyCatalogue(tx *gorm.DB, b *CatalogueBatch, res *CatalogueBatchResult) e
 		if p.Price < 0 {
 			return badBatch("A price can't be negative")
 		}
+		if msg := priceError(p.Price); msg != "" {
+			return badBatch("%s", msg)
+		}
 		var item dto.ClientItem
 		if err := tx.Where("id = ? AND client_id = ?", p.ClientItemId, b.ClientId).First(&item).Error; err != nil {
 			return badBatch("Catalogue item %d isn't this client's", p.ClientItemId)

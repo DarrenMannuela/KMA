@@ -44,7 +44,7 @@ func PostClient(c *gin.Context) {
 	}
 
 	if result := db.Create(&newClient); result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed"})
+		createError(c, result.Error, "This client already exists")
 		return
 	}
 	c.JSON(201, newClient)

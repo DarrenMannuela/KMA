@@ -110,6 +110,9 @@ func PostFinanceBatch(c *gin.Context) {
 
 func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 	touched := map[string]bool{} // headers that lost a line
+	// A pasted or imported sheet has hundreds of lines under a few Kas Bons
+	// and suppliers: each is looked up once, not once per line.
+	needHeader, needSupplier := cachedCheck(needHeader), cachedCheck(needSupplier)
 	for _, h := range b.NewHeaders {
 		if err := createHeader(tx, h, true, res); err != nil {
 			return err
@@ -143,6 +146,9 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 		if err := needSupplier(tx, item.SupplierId); err != nil {
 			return err
 		}
+		if msg := lineError(&item); msg != "" {
+			return badBatch("%s", msg)
+		}
 		item.Header, item.Supplier = dto.FinanceHeader{}, dto.Supplier{}
 		if err := tx.Omit("Header", "Supplier").Create(&item).Error; err != nil {
 			return err
@@ -152,6 +158,9 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 	for _, item := range b.OperationCreate {
 		if err := needHeader(tx, item.HeaderId); err != nil {
 			return err
+		}
+		if msg := lineError(&item); msg != "" {
+			return badBatch("%s", msg)
 		}
 		item.Header = dto.FinanceHeader{}
 		if err := tx.Omit("Header").Create(&item).Error; err != nil {
@@ -217,12 +226,18 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 	// destroy a header this request never touched (e.g. during a replayed
 	// undo of an earlier move).
 	for id := range touched {
+		// A failed count must not read as "empty" and delete a Kas Bon
+		// that still has lines.
 		var n int64
-		tx.Model(&dto.ProductionItem{}).Where("header_id = ?", id).Count(&n)
+		if err := tx.Model(&dto.ProductionItem{}).Where("header_id = ?", id).Count(&n).Error; err != nil {
+			return err
+		}
 		if n > 0 {
 			continue
 		}
-		tx.Model(&dto.OperationItem{}).Where("header_id = ?", id).Count(&n)
+		if err := tx.Model(&dto.OperationItem{}).Where("header_id = ?", id).Count(&n).Error; err != nil {
+			return err
+		}
 		if n > 0 {
 			continue
 		}
@@ -242,6 +257,9 @@ func createHeader(tx *gorm.DB, h dto.FinanceHeader, mustBeNew bool, res *Finance
 	h.Id = strings.TrimSpace(h.Id)
 	if h.Id == "" {
 		return badBatch("A Kas Bon needs an ID")
+	}
+	if msg := docIDError(h.Id); msg != "" {
+		return badBatch("%s", msg)
 	}
 	var existing dto.FinanceHeader
 	if tx.Where("id = ?", h.Id).First(&existing).Error == nil {
@@ -305,6 +323,9 @@ func patchItem(tx *gorm.DB, model interface{}, p ItemPatch, allowed map[string]f
 	if len(updates) == 0 {
 		return nil
 	}
+	if msg := patchValueError(model, updates); msg != "" {
+		return badBatch("%s", msg)
+	}
 	if id, ok := updates["header_id"].(string); ok {
 		if err := needHeaderFn(tx, id); err != nil {
 			return err
@@ -316,6 +337,22 @@ func patchItem(tx *gorm.DB, model interface{}, p ItemPatch, allowed map[string]f
 		}
 	}
 	return tx.Model(model).Where("id = ?", p.Id).Updates(updates).Error
+}
+
+// cachedCheck remembers which ids a check has already passed within one
+// batch (one transaction, so they can't disappear in between).
+func cachedCheck[K comparable](check func(*gorm.DB, K) error) func(*gorm.DB, K) error {
+	ok := map[K]bool{}
+	return func(tx *gorm.DB, id K) error {
+		if ok[id] {
+			return nil
+		}
+		if err := check(tx, id); err != nil {
+			return err
+		}
+		ok[id] = true
+		return nil
+	}
 }
 
 func needSupplier(tx *gorm.DB, id int) error {

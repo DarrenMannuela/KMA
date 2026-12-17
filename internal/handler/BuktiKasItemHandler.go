@@ -70,6 +70,9 @@ func PostBuktiKasItem(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "header_id is required"})
 		return
 	}
+	if refuseLine(c, &item) {
+		return
+	}
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if item.InvoiceId != nil && *item.InvoiceId != "" {
@@ -119,6 +122,9 @@ func UpdateBuktiKasItem(c *gin.Context) {
 	// redirect Save()'s WHERE clause and silently no-op instead of
 	// updating this row.
 	existing.Id = originalId
+	if refuseLine(c, &existing) {
+		return
+	}
 
 	var before dto.BuktiKasItem
 	db.First(&before, "id = ?", id)

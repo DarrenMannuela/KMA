@@ -42,6 +42,10 @@ func PostFinanceHeader(c *gin.Context) {
 		return
 	}
 
+	if refuseDocID(c, &header.Id) {
+		return
+	}
+
 	// Same pattern as PostOrders/PostInvoice — Kas Bon IDs ("01/KB/26")
 	// are also client-suggested sequential numbers (see Orders.go's
 	// default tag), so they're exposed to the identical race.
@@ -52,7 +56,7 @@ func PostFinanceHeader(c *gin.Context) {
 	}
 
 	if err := db.Create(&header).Error; err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "A finance header with this ID already exists"})
+		createError(c, err, "A finance header with this ID already exists")
 		return
 	}
 
@@ -84,7 +88,10 @@ func UpdateFinanceHeader(c *gin.Context) {
 	}
 
 	newId := existing.Id
-	if _, ok := raw["id"]; ok && body.Id != "" {
+	if _, ok := raw["id"]; ok && body.Id != "" && body.Id != existing.Id {
+		if refuseDocID(c, &body.Id) {
+			return
+		}
 		newId = body.Id
 	}
 	if newId != existing.Id {
