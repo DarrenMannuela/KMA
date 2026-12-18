@@ -54,10 +54,27 @@ func createError(c *gin.Context, err error, dupMsg string) {
 		c.JSON(http.StatusConflict, gin.H{"error": dupMsg})
 	case isForeignKeyViolation(err):
 		log.Printf("create refused, missing link: %v", err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "It points at a record that no longer exists. Refresh the page and try again."})
+		c.JSON(http.StatusBadRequest, gin.H{"error": missingLinkMsg})
 	default:
 		dbError(c, err)
 	}
+}
+
+const missingLinkMsg = "It points at a record that no longer exists. Refresh the page and try again."
+
+// writeError answers a failed insert or update that has no duplicate to
+// report: 400 for a link to something that doesn't exist (a line saved
+// under a Kas Bon someone just deleted, a contact for a removed client),
+// otherwise 500 with the same message as before. A missing link used to be
+// a 500 too, which read as "the server broke" rather than "refresh".
+func writeError(c *gin.Context, err error, msg string) {
+	if isForeignKeyViolation(err) {
+		log.Printf("write refused, missing link: %v", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": missingLinkMsg})
+		return
+	}
+	log.Printf("write failed: %v", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"error": msg})
 }
 
 // ── Guard rails on what people type ─────────────────────────────────────────

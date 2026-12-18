@@ -28,6 +28,11 @@ func main() {
 	// Open the shared connection now, so a database that can't be opened stops
 	// the server at start rather than mid-request.
 	handler.Connect()
+	log.Printf("SQLite %s", handler.SQLiteVersion())
+	// Table statistics for the query planner, now and every few hours.
+	handler.Optimize(true)
+	stopOptimizing := make(chan struct{})
+	go handler.KeepOptimized(stopOptimizing)
 
 	r := gin.Default()
 	// The largest thing anyone sends is a 20MB catalogue PDF (nginx allows
@@ -268,7 +273,8 @@ func main() {
 
 	// An http.Server so a stop is graceful: on SIGTERM (every Docker stop and
 	// update) it stops taking requests, lets those in flight finish (up to 20s;
-	// compose allows 30s), then closes the database, folding the WAL back in.
+	// compose allows 30s), then closes the database (after a last PRAGMA
+	// optimize), folding the WAL back in.
 	// ReadHeaderTimeout drops clients that never finish their headers; there's
 	// no overall read timeout, since a photo upload on a slow phone takes a while.
 	srv := &http.Server{
@@ -292,6 +298,8 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("Stopped before every request finished: %v", err)
 	}
+	close(stopOptimizing)
+	handler.Optimize(false) // SQLite's advice: once more before closing
 	if sqlDB, err := handler.Connect().DB(); err == nil {
 		if err := sqlDB.Close(); err != nil {
 			log.Printf("Closing the database: %v", err)

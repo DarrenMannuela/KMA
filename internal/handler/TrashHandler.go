@@ -94,6 +94,12 @@ type restoreConflict struct{ msg string }
 
 func (e restoreConflict) Error() string { return e.msg }
 
+// deleteRefused is a delete that something still depends on; answered 409
+// with its message shown as is, nothing removed.
+type deleteRefused struct{ msg string }
+
+func (e deleteRefused) Error() string { return e.msg }
+
 func snapshotOrder(tx *gorm.DB, id string) (orderSnapshot, error) {
 	var s orderSnapshot
 	if err := tx.Where("id = ?", id).First(&s.Order).Error; err != nil {
@@ -266,9 +272,12 @@ func deleteWithTrash(c *gin.Context, kind, id, notFound string, remove func(tx *
 		restoreId, err = trash(tx, kind, id, snap)
 		return err
 	})
+	var refused deleteRefused
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": notFound})
+	case errors.As(err, &refused):
+		c.JSON(http.StatusConflict, gin.H{"error": refused.msg})
 	case err != nil:
 		dbError(c, err)
 	default:
@@ -412,6 +421,17 @@ func restoreDelivery(tx *gorm.DB, s deliverySnapshot) error {
 	return insert(tx, s.Items)
 }
 
+// restoreDeliveryItem puts one DO/SJ line back on its delivery.
+func restoreDeliveryItem(tx *gorm.DB, line dto.DeliveryItem) error {
+	if ok, err := exists(tx, &dto.Delivery{}, line.DeliveryId); err != nil || !ok {
+		if err != nil {
+			return err
+		}
+		return restoreConflict{fmt.Sprintf("Delivery %s no longer exists; put it back first.", line.DeliveryId)}
+	}
+	return insert(tx, []dto.DeliveryItem{line})
+}
+
 func restoreClient(tx *gorm.DB, s clientSnapshot) error {
 	if ok, err := exists(tx, &dto.Client{}, s.Client.Id); err != nil || ok {
 		if err != nil {
@@ -490,6 +510,12 @@ func restoreRecord(tx *gorm.DB, rec dto.DeletedRecord) error {
 			return err
 		}
 		return restoreDelivery(tx, s)
+	case "delivery_item":
+		var line dto.DeliveryItem
+		if err := unmarshal(&line); err != nil {
+			return err
+		}
+		return restoreDeliveryItem(tx, line)
 	case "client":
 		var s clientSnapshot
 		if err := unmarshal(&s); err != nil {

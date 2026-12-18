@@ -59,8 +59,8 @@ Twenty-one entities, each with its own handler file in `internal/handler/`:
   **SupplierDocument** — each supplier has its own catalogue: materials
   (with a current price) and each material's colours, plus its catalogue
   or price-list files (PDF or photos), all cascade-deleted with it.
-- **DeletedRecord** — what a delete of an order, invoice, delivery, client
-  or supplier removed, kept 30 days so Undo can put it back (see
+- **DeletedRecord** — what a delete of an order, invoice, delivery, delivery
+  line, client or supplier removed, kept 30 days so Undo can put it back (see
   `TrashHandler.go`).
 
 Most `id` columns are client-chosen sequential strings (e.g.
@@ -78,6 +78,30 @@ queue rather than failing as "database is locked". `_synchronous=NORMAL`
 (safe with WAL) saves a disk flush per commit. Only queries slower than
 500ms, and real errors, are logged. Gin runs in release mode in the image
 (`GIN_MODE=release`).
+
+**SQLite version.** The driver (`github.com/mattn/go-sqlite3`) carries its own
+copy of SQLite, so the SQLite in use is whatever the driver version bundles;
+the server logs it at start (`SQLite 3.53.4`). It must be 3.51.3 or later:
+older versions have the "WAL-reset" bug, a rare race between a checkpoint and
+a write that can silently corrupt a WAL database opened by several
+connections at once — exactly how this server runs (a pool of 4, plus the
+backup's `sqlite3`). Driver v1.14.22 bundled 3.45.1; v1.14.52 bundles 3.53.4.
+`TestDatabaseUpkeep` fails if a downgrade ever brings an affected version
+back. See https://sqlite.org/news.html (3.51.3) and Tailscale's write-up,
+https://tailscale.com/blog/sqlite-wal-reset-bug.
+
+**Planner statistics.** SQLite picks indexes better with table statistics
+(`sqlite_stat1`), which nothing used to gather. The server runs
+`PRAGMA optimize=0x10002` at start (a few milliseconds), plain
+`PRAGMA optimize` every 6 hours and once more before it closes the database,
+as https://sqlite.org/pragma.html#pragma_optimize recommends; each run only
+re-analyses tables that changed enough to matter. A failure is only logged.
+
+**Indexes.** Every foreign-key column has an index, so deleting a parent
+(which clears or cascades into its children) looks the children up instead
+of reading the whole table; `deliveries.client_contact_id` was the one
+missing (deleting a contact read every delivery). Start-up's AutoMigrate adds
+it; nothing else in the table changes.
 
 ## API
 
@@ -160,13 +184,25 @@ so a partial update never zeroes out the rest of the row.
   `{"settings": {...}}` (an object, up to 8KB; the frontend fills in and
   limits each value), and `DELETE /print-layout/:type` goes back to the
   document's built-in layout. Stored in `print_layouts`.
-- Deleting an order, invoice, delivery, client or supplier still answers
-  `204`, now with an `X-Restore-Id` header. `POST /api/v1/trash/:id/restore`
+- Deleting an order, invoice, delivery, delivery line, client or supplier
+  still answers `204`, now with an `X-Restore-Id` header (the frontend's
+  delete toast offers Undo whenever it's there, so a deleted DO/SJ line now
+  gets Undo with no frontend change). `POST /api/v1/trash/:id/restore`
   puts the record back with everything the delete took along (an order's
   items, invoices and deliveries, and its Kas Bon links; a client's contacts
   and catalogue, and the orders and deliveries it was linked to) in one
   transaction. It answers `409` when something with the same number was
-  added since, or an invoice's order is gone, and `404` once restored.
+  added since, or an invoice's order (a delivery line's delivery) is gone,
+  and `404` once restored.
+- **A supplier on Kas Bon lines isn't deleted.** Kas Bon lines keep their
+  supplier (deleting a supplier must never delete money records), so
+  `DELETE /supplier/:id` answers `409` "This supplier is on Kas Bon lines, so
+  it can't be deleted. Move those lines to another supplier first." It used
+  to be a bare `500` "A database error occurred".
+- **Delivery lines** (`/delivery-item`) follow the order items' rules: a
+  quantity of 1 to 1,000,000 (`400`), and no new line on the delivery of a
+  cancelled order (`409`, as for new deliveries; existing lines can still be
+  edited and deleted).
 - `GET/PUT /api/v1/budget`, `/api/v1/recurring-cost` (CRUD) and
   `POST /api/v1/recurring-cost/post-month` (adds the month's Kas Bon;
   posting a month twice adds nothing).
@@ -184,7 +220,12 @@ so a partial update never zeroes out the rest of the row.
   unique name answers `409` (the frontend's "take the next number" retry
   relies on it); one that links to something missing (a deleted client, say)
   answers `400`; anything else is a `500`, logged on the server. Before, every
-  failed create read as "already exists".
+  failed create read as "already exists". The single-line saves without a
+  duplicate to report (Kas Bon production/operation lines, delivery lines,
+  client contacts) answer the same `400` "It points at a record that no
+  longer exists. Refresh the page and try again." for a missing link — a line
+  saved under a Kas Bon someone else just deleted, say — instead of a `500`
+  (`writeError` in `helper.go`).
 - **Error messages are English;** the frontend shows each in the app's
   language by looking it up word for word in
   `KMA-Frontend/src/i18n/locales/{en,id}/server-errors.json` (unlisted ones

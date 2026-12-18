@@ -63,3 +63,57 @@ func Connect() *gorm.DB {
 	})
 	return dbInstance
 }
+
+// SQLite's query planner picks indexes better when it has statistics about
+// the tables, which ANALYZE gathers and nothing here ever ran. Since SQLite
+// 3.46 the recommended way is PRAGMA optimize: on open with 0x10002 (look at
+// every table), then plain every few hours and before closing; each run only
+// re-analyses tables that changed enough to matter, so it's usually a no-op.
+// https://sqlite.org/pragma.html#pragma_optimize
+const optimizeEvery = 6 * time.Hour
+
+// Optimize runs PRAGMA optimize once: thorough when the server starts,
+// plain afterwards. A failure is only logged; it never stops a request.
+func Optimize(atStart bool) {
+	sqlDB, err := Connect().DB()
+	if err != nil {
+		return
+	}
+	pragma := "PRAGMA optimize"
+	if atStart {
+		pragma = "PRAGMA optimize=0x10002"
+	}
+	start := time.Now()
+	if _, err := sqlDB.Exec(pragma); err != nil {
+		log.Printf("%s: %v", pragma, err)
+		return
+	}
+	if atStart {
+		log.Printf("%s took %v", pragma, time.Since(start).Round(time.Millisecond))
+	}
+}
+
+// KeepOptimized re-runs Optimize every optimizeEvery until stop is closed.
+func KeepOptimized(stop <-chan struct{}) {
+	t := time.NewTicker(optimizeEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			Optimize(false)
+		}
+	}
+}
+
+// SQLiteVersion is the SQLite library the server was built with, for the
+// start-up log: 3.51.3 or later carries the fix for the WAL-reset
+// corruption bug (see README, "SQLite version").
+func SQLiteVersion() string {
+	var v string
+	if err := Connect().Raw("SELECT sqlite_version()").Scan(&v).Error; err != nil {
+		return "unknown"
+	}
+	return v
+}

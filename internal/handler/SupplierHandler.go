@@ -107,12 +107,24 @@ func UpdateSupplier(c *gin.Context) {
 
 // DeleteSupplier removes a supplier with its catalogue and documents (their
 // files stay on disk, so Undo can bring them back too).
+const supplierInUseMsg = "This supplier is on Kas Bon lines, so it can't be deleted. Move those lines to another supplier first."
+
 func DeleteSupplier(c *gin.Context) {
 	id := strings.TrimPrefix(c.Param("id"), "/")
 	deleteWithTrash(c, "supplier", id, "Supplier not found", func(tx *gorm.DB) (any, error) {
 		snap, err := snapshotSupplier(tx, id)
 		if err != nil {
 			return nil, err
+		}
+		// Kas Bon lines keep their supplier (no cascade: deleting a supplier
+		// must never delete money records), so the database refuses the
+		// delete. Say why, instead of a bare "database error".
+		var lines int64
+		if err := tx.Model(&dto.ProductionItem{}).Where("supplier_id = ?", id).Count(&lines).Error; err != nil {
+			return nil, err
+		}
+		if lines > 0 {
+			return nil, deleteRefused{supplierInUseMsg}
 		}
 		return snap, tx.Where("id = ?", id).Delete(&dto.Supplier{}).Error
 	})

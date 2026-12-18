@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func GetDeliveryItem(c *gin.Context) {
@@ -30,12 +32,38 @@ func PostDeliveryItem(c *gin.Context) {
 		return
 	}
 
+	if deliveryLineRefused(c, db, &newDeliveryItems) {
+		return
+	}
+
 	results := db.Create(&newDeliveryItems)
 	if results.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed"})
+		writeError(c, results.Error, "Database insert failed")
 		return
 	}
 	c.JSON(201, newDeliveryItems)
+}
+
+// deliveryLineRefused answers for a delivery line that can't be saved: a
+// quantity out of range (the same limits as an order's items), or a new
+// line on a delivery whose order is cancelled — a cancelled order takes no
+// new deliveries, so it takes no new lines on its old ones either. A
+// delivery that isn't there is left to the foreign key (400).
+func deliveryLineRefused(c *gin.Context, db *gorm.DB, line *dto.DeliveryItem) bool {
+	if msg := qtyError(line.Amount); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return true
+	}
+	var d dto.Delivery
+	err := db.Select("id", "order_id").Where("id = ?", line.DeliveryId).First(&d).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false
+	}
+	if err != nil {
+		dbError(c, err)
+		return true
+	}
+	return d.OrderId != nil && itemRefused(c, db, *d.OrderId)
 }
 
 func UpdateDeliveryItem(c *gin.Context) {
@@ -49,6 +77,7 @@ func UpdateDeliveryItem(c *gin.Context) {
 		return
 	}
 	originalId := existing.Id
+	originalDelivery := existing.DeliveryId
 
 	if err := c.ShouldBindBodyWithJSON(&existing); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
@@ -58,28 +87,33 @@ func UpdateDeliveryItem(c *gin.Context) {
 	// wrong row (or none).
 	existing.Id = originalId
 
+	// Quantity always; the cancelled-order check only when the line moves to
+	// another delivery (editing a line already on it stays possible).
+	if msg := qtyError(existing.Amount); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
+	if existing.DeliveryId != originalDelivery && deliveryLineRefused(c, db, &existing) {
+		return
+	}
+
 	if result := db.Save(&existing); result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Update failed"})
+		writeError(c, result.Error, "Update failed")
 		return
 	}
 	c.JSON(http.StatusOK, existing)
 }
 
+// DeleteDeliveryItem removes one line of a DO/SJ, keeping it in the trash
+// like a deleted delivery: the 204 carries X-Restore-Id, so the toast's Undo
+// puts the line back.
 func DeleteDeliveryItem(c *gin.Context) {
 	id := c.Param("id")
-	db := Connect()
-
-	result := db.Where("id = ?", id).Delete(&dto.DeliveryItem{})
-
-	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Delete failed"})
-		return
-	}
-
-	if result.RowsAffected == 0 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Item Order not found"})
-		return
-	}
-
-	c.Status(http.StatusNoContent)
+	deleteWithTrash(c, "delivery_item", id, "Item Order not found", func(tx *gorm.DB) (any, error) {
+		var line dto.DeliveryItem
+		if err := tx.Where("id = ?", id).First(&line).Error; err != nil {
+			return nil, err
+		}
+		return line, tx.Where("id = ?", id).Delete(&dto.DeliveryItem{}).Error
+	})
 }

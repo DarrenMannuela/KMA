@@ -73,7 +73,7 @@ func PostOperationItem(c *gin.Context) {
 		return
 	}
 	if err := db.Create(&item).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed"})
+		writeError(c, err, "Database insert failed")
 		return
 	}
 
@@ -109,7 +109,7 @@ func UpdateOperationItem(c *gin.Context) {
 	}
 
 	if err := db.Save(&existing).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Update failed"})
+		writeError(c, err, "Update failed")
 		return
 	}
 

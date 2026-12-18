@@ -58,7 +58,7 @@ func PostClientContact(c *gin.Context) {
 	}
 
 	if result := db.Create(&newContact); result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database insert failed"})
+		writeError(c, result.Error, "Database insert failed")
 		return
 	}
 	c.JSON(201, newContact)
@@ -114,7 +114,7 @@ func UpdateClientContact(c *gin.Context) {
 
 	if len(updates) > 0 {
 		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+			writeError(c, err, "A database error occurred")
 			return
 		}
 	}
