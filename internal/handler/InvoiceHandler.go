@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/DarrenMannuela/KMA/dto"
@@ -42,35 +43,64 @@ func PostInvoice(c *gin.Context) {
 	if refuseDocID(c, &newInvoice.Id) {
 		return
 	}
-	if msg := invoiceMoneyError(newInvoice.DownPayment, newInvoice.Discount); msg != "" {
+	if msg := firstError(invoiceTypeError(newInvoice.Type), invoiceMoneyError(newInvoice.DownPayment, newInvoice.Discount)); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
 
-	// As PostOrders: a precheck for the common "same suggested number" case;
-	// a create failure after it is treated as the simultaneous case.
-	var conflict dto.Invoice
-	if err := db.Where("id = ?", newInvoice.Id).First(&conflict).Error; err == nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "An invoice with this ID already exists"})
-		return
-	}
-
-	// A cancelled order isn't billed; reactivate it first.
-	var order dto.Orders
-	if err := db.Where("id = ?", newInvoice.OrderId).First(&order).Error; err == nil && order.CancelledAt != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "This order is cancelled. Reactivate it before making an invoice."})
-		return
-	}
-
-	result := db.Create(&newInvoice)
-	if result.Error != nil {
-		// Two requests can both pass the precheck; the primary key then lets
-		// only one in.
-		createError(c, result.Error, "An invoice with this ID already exists")
+	// The checks run inside the transaction, which holds SQLite's write
+	// lock from its start: two people saving at the same moment are taken
+	// one after the other, so the second sees the first one's invoice (a
+	// DP made twice from two screens) or a cancellation made meanwhile.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if taken, err := exists(tx, &dto.Invoice{}, newInvoice.Id); err != nil || taken {
+			if err != nil {
+				return err
+			}
+			return batchError{http.StatusConflict, invoiceExistsMsg}
+		}
+		// A cancelled order isn't billed; reactivate it first.
+		cancelled, err := orderCancelled(tx, newInvoice.OrderId)
+		if err != nil {
+			return err
+		}
+		if cancelled {
+			return batchError{http.StatusConflict, "This order is cancelled. Reactivate it before making an invoice."}
+		}
+		if err := refuseSecondInvoice(tx, newInvoice.OrderId, newInvoice.Type, newInvoice.Id); err != nil {
+			return err
+		}
+		if err := tx.Create(&newInvoice).Error; err != nil {
+			return err
+		}
+		// The form's total came from the items as they were when it opened;
+		// someone may have changed them since. Like every item change, the
+		// new invoice follows the order's items as they are now (an order
+		// with no items has no sum to follow).
+		var items int64
+		if err := tx.Model(&dto.Items{}).Where("order_id = ?", newInvoice.OrderId).Count(&items).Error; err != nil {
+			return err
+		}
+		if items == 0 {
+			return nil
+		}
+		if err := syncOrderInvoices(tx, newInvoice.OrderId); err != nil {
+			return err
+		}
+		return tx.Where("id = ?", newInvoice.Id).First(&newInvoice).Error
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": invoiceExistsMsg})
+			return
+		}
+		answerTxError(c, err)
 		return
 	}
 	c.JSON(201, newInvoice)
 }
+
+const invoiceExistsMsg = "An invoice with this ID already exists"
 
 func UpdateInvoice(c *gin.Context) {
 	id := getID(c)
@@ -107,19 +137,20 @@ func UpdateInvoice(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
-	if newId != existing.Id {
-		var conflict dto.Invoice
-		if err := db.Where("id = ?", newId).First(&conflict).Error; err == nil {
-			c.JSON(http.StatusConflict, gin.H{"error": "An invoice with this ID already exists"})
+	_, typeSent := raw["type"]
+	if typeSent {
+		if msg := invoiceTypeError(body.Type); msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 			return
 		}
 	}
 
 	updates := map[string]interface{}{"id": newId}
-	if _, ok := raw["order_id"]; ok {
+	_, orderSent := raw["order_id"]
+	if orderSent {
 		updates["order_id"] = body.OrderId
 	}
-	if _, ok := raw["type"]; ok {
+	if typeSent {
 		updates["type"] = body.Type
 	}
 	if _, ok := raw["kepada_yth"]; ok {
@@ -167,46 +198,106 @@ func UpdateInvoice(c *gin.Context) {
 	if _, ok := raw["paid_date"]; ok {
 		updates["paid_date"] = body.PaidDate
 	}
-	if _, ok := raw["status"]; ok {
-		// Paid by a Bukti Kas line: it's unpaid again only by unlinking that
-		// line, so the two can't disagree.
-		if body.Status != "paid" && existing.Status == "paid" {
-			var linked int64
-			db.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", existing.Id).Count(&linked)
-			if linked > 0 {
-				c.JSON(http.StatusConflict, gin.H{"error": "This invoice is paid by a Bukti Kas line. Unlink or delete that line to make it unpaid."})
-				return
-			}
-		}
+	_, statusSent := raw["status"]
+	if statusSent {
 		updates["status"] = body.Status
 	}
 
 	// One transaction, so a renamed invoice never loses its print-page
-	// formatting: the sheet moves to the new number with it.
-	if err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&dto.Invoice{}).Where("id = ?", existing.Id).Updates(updates).Error; err != nil {
+	// formatting: the sheet moves to the new number with it. The checks
+	// are inside it too (it holds the write lock from its start), so they
+	// see what is there now, not what was there before someone else's
+	// save landed.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var cur dto.Invoice
+		if err := tx.Where("id = ?", existing.Id).First(&cur).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errChangedElsewhere
+			}
 			return err
 		}
-		if newId == existing.Id {
+		if newId != cur.Id {
+			if taken, err := exists(tx, &dto.Invoice{}, newId); err != nil || taken {
+				if err != nil {
+					return err
+				}
+				return batchError{http.StatusConflict, invoiceExistsMsg}
+			}
+		}
+		orderId, typ := cur.OrderId, cur.Type
+		if orderSent {
+			orderId = body.OrderId
+		}
+		if typeSent {
+			typ = body.Type
+		}
+		if orderId != cur.OrderId || typ != cur.Type {
+			if err := refuseSecondInvoice(tx, orderId, typ, cur.Id); err != nil {
+				return err
+			}
+		}
+		if orderId != cur.OrderId {
+			cancelled, err := orderCancelled(tx, orderId)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				return batchError{http.StatusConflict, "This order is cancelled. Reactivate it before making an invoice."}
+			}
+		}
+		if statusSent && body.Status != cur.Status {
+			// A cancelled order's invoices follow it; reactivating the
+			// order is what makes them payable again.
+			if err := refuseIfCancelled(tx, orderId); err != nil {
+				return err
+			}
+			// Paid by a Bukti Kas line: it's unpaid again only by
+			// unlinking that line, so the two can't disagree.
+			if body.Status != "paid" && cur.Status == "paid" {
+				var linked int64
+				if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", cur.Id).Count(&linked).Error; err != nil {
+					return err
+				}
+				if linked > 0 {
+					return batchError{http.StatusConflict, "This invoice is paid by a Bukti Kas line. Unlink or delete that line to make it unpaid."}
+				}
+			}
+		}
+
+		res := tx.Model(&dto.Invoice{}).Where("id = ?", cur.Id).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errChangedElsewhere
+		}
+		if newId == cur.Id {
 			return nil
 		}
 		// A sheet left under the new number (its invoice long gone) gives way.
 		if err := tx.Where("invoice_id = ?", newId).Delete(&dto.InvoiceSheet{}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&dto.InvoiceSheet{}).Where("invoice_id = ?", existing.Id).Update("invoice_id", newId).Error; err != nil {
+		if err := tx.Model(&dto.InvoiceSheet{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error; err != nil {
 			return err
 		}
 		// Bukti Kas lines paying it point at the new number too.
-		return tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", existing.Id).Update("invoice_id", newId).Error
-	}); err != nil {
-		dbError(c, err)
+		return tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": invoiceExistsMsg})
+			return
+		}
+		answerTxError(c, err)
 		return
 	}
 
 	var updated dto.Invoice
 	if err := db.Where("id = ?", newId).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		// Saved, then renamed or deleted by someone else before it could be
+		// read back.
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

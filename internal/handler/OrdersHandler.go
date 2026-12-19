@@ -144,8 +144,14 @@ func UpdateOrders(c *gin.Context) {
 	// CASCADE. Cost lines point at an order without a foreign key, so a rename
 	// carries them along here, in the same transaction.
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&dto.Orders{}).Where("id = ?", existing.Id).Updates(updates).Error; err != nil {
-			return err
+		res := tx.Model(&dto.Orders{}).Where("id = ?", existing.Id).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		// Renamed or deleted by someone else since it was read: nothing
+		// was saved, and saying so beats a 500 on the reload below.
+		if res.RowsAffected == 0 {
+			return errChangedElsewhere
 		}
 		if newId != existing.Id {
 			if err := relinkCosts(tx, existing.Id, &newId); err != nil {
@@ -165,7 +171,12 @@ func UpdateOrders(c *gin.Context) {
 		return tx.Model(&dto.Invoice{}).Where("order_id = ? AND status = ?", newId, from).Update("status", to).Error
 	})
 	if err != nil {
-		dbError(c, err)
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "An order with this ID already exists"})
+			return
+		}
+		// A client or contact deleted meanwhile is a missing link (400).
+		answerTxError(c, err)
 		return
 	}
 
@@ -173,7 +184,7 @@ func UpdateOrders(c *gin.Context) {
 	// the client happened to send.
 	var updated dto.Orders
 	if err := db.Where("id = ?", newId).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

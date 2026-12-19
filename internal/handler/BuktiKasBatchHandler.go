@@ -19,7 +19,7 @@ import (
 type BuktiKasBatch struct {
 	NewHeaders   []dto.BuktiKasHeader `json:"new_headers"`
 	Headers      []dto.BuktiKasHeader `json:"headers"`
-	HeaderUpdate []dto.BuktiKasHeader `json:"header_update"`
+	HeaderUpdate []headerPatch        `json:"header_update"`
 	ItemCreate   []dto.BuktiKasItem   `json:"item_create"`
 	ItemUpdate   []ItemPatch          `json:"item_update"`
 	ItemDelete   []uint               `json:"item_delete"`
@@ -95,12 +95,14 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 		if err := tx.Where("id = ?", h.Id).First(&before).Error; err != nil {
 			return batchError{http.StatusNotFound, fmt.Sprintf("Bukti Kas %s not found", h.Id)}
 		}
-		if h.Date == "" {
-			return badBatch("Bukti Kas %s needs a date", h.Id)
-		}
-		if err := tx.Model(&dto.BuktiKasHeader{}).Where("id = ?", h.Id).
-			Updates(map[string]interface{}{"date": h.Date, "description": h.Description}).Error; err != nil {
+		u, err := h.updates("Bukti Kas")
+		if err != nil {
 			return err
+		}
+		if len(u) > 0 {
+			if err := tx.Model(&dto.BuktiKasHeader{}).Where("id = ?", h.Id).Updates(u).Error; err != nil {
+				return err
+			}
 		}
 		// A new date moves the paid date of what its lines pay.
 		var lines []dto.BuktiKasItem
@@ -117,6 +119,9 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 		}
 		if msg := lineError(&item); msg != "" {
 			return badBatch("%s", msg)
+		}
+		if err := needOrder(tx, orderRef(item.OrderId)); err != nil {
+			return err
 		}
 		item.Header = dto.BuktiKasHeader{}
 		if item.InvoiceId != nil && *item.InvoiceId != "" {
@@ -140,7 +145,7 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 		if err := tx.Where("id = ?", p.Id).First(&before).Error; err != nil {
 			return batchError{http.StatusNotFound, fmt.Sprintf("Bukti Kas line %d not found", p.Id)}
 		}
-		if err := patchItem(tx, &dto.BuktiKasItem{}, p, buktiKasItemFields, needBuktiKasHeader); err != nil {
+		if err := patchItem(tx, &dto.BuktiKasItem{}, p, buktiKasItemFields, needBuktiKasHeader, needOrder); err != nil {
 			return err
 		}
 		res.ItemsBefore = append(res.ItemsBefore, before)

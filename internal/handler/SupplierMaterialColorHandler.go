@@ -126,7 +126,7 @@ func UpdateSupplierMaterialColor(c *gin.Context) {
 
 	var updated dto.SupplierMaterialColor
 	if err := db.Where("id = ?", id).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

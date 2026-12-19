@@ -246,6 +246,58 @@ so a partial update never zeroes out the rest of the row.
 - **Request size.** Every request body is capped at 25MB (nginx's own limit),
   so an oversized one is refused before it's read into memory.
 
+### Several people at once
+
+Staff work on the same orders and invoices at the same time, so each rule
+that depends on other rows is checked inside the write's own transaction.
+SQLite is opened with `_txlock=immediate`, so a transaction holds the write
+lock from its start and two of them can't both pass a check and then both
+write. `internal/handler/concurrency_test.go` covers these.
+
+- **Updates write only the fields sent.** `PATCH` on an item, delivery,
+  delivery line, Kas Bon production/operation line, order, client and
+  supplier re-reads the row in the transaction and writes just the columns
+  in the request. An item's `sub_total` is worked out in SQL from the row as
+  it is then (`amount * ?` when only the price is sent), so two people
+  changing the quantity and the price at once keep both. In
+  `/finance/batch` and `/bukti-kas/batch`, `header_update` entries carry
+  only what changes (`{"id", "date"?, "description"?}`).
+- **Something renamed or deleted meanwhile** answers `409` "Someone else
+  renamed or deleted this in the meantime. Refresh the page and try again."
+  (an update that matched no row, or a row gone before it could be read
+  back), instead of a `500`.
+- **One DP and one Pelunasan per order.** `POST /invoice`, a `PATCH` that
+  changes an invoice's order or type, and restoring an invoice from the bin
+  answer `409` "Order … already has a DP invoice (…). Open that one
+  instead." when the order has one of that type. `type` must be `DP` or
+  `Pelunasan` (`400`). A new invoice for an order with items is worked out
+  from the items at the moment it's saved (`syncOrderInvoices`), whatever
+  totals the request carried.
+- **Invoice status.** Setting a status re-checks a cancelled order inside
+  the transaction, and a paid invoice can't be set unpaid while a Bukti Kas
+  line pays it (`409`). A Bukti Kas line can't be linked to an invoice that
+  other lines already pay in full.
+- **Deliveries stop at what was ordered.** Adding a delivery line, changing
+  one, moving a delivery to another order, or restoring a delivery or line
+  from the bin answers `409` "Order … has 50 of KAOS - L, and this would
+  deliver 60 in all. Lower the quantity." when the order's delivered total
+  of that item and size would pass its ordered quantity. It only refuses a
+  change that adds to the total, and only for items the order has.
+- **Kas Bon lines name a real order.** A production or operation line
+  created or patched in a batch with an `order_id` that doesn't exist is
+  refused ("Order … doesn't exist") and the batch saves nothing.
+- **Invoice formatting.** `PUT /invoice-sheet` takes an optional `base`:
+  the `updated_at` the client last loaded (`null` when nothing was saved
+  yet). If the row has changed since, it answers `409` with the message
+  "Someone else changed this invoice's formatting meanwhile. Their version
+  is shown now; make your change again." and the current `settings` and
+  `updated_at`, which the frontend shows. Without `base` it saves as
+  before.
+- **Undo keeps payments.** Restoring an order or invoice from the bin relinks
+  the Bukti Kas lines that paid its invoices (only lines not since linked to
+  something else), so the invoice comes back paid. A record already put
+  back answers `404` "There's nothing to put back…".
+
 ## Auth
 
 This service holds no passwords or sessions. Every route under

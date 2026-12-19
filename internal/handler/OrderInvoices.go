@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -53,6 +54,29 @@ func refuseIfCancelled(tx *gorm.DB, orderIds ...string) error {
 		}
 	}
 	return nil
+}
+
+// refuseSecondInvoice keeps an order to one DP invoice (a full invoice is a
+// DP of 0) and one Pelunasan: the order page, the to-do list and the totals
+// all read "the" DP of an order, and a second one was silently rewritten to
+// match the first. Run it inside the transaction that writes the invoice.
+func refuseSecondInvoice(tx *gorm.DB, orderId, typ, exceptId string) error {
+	if orderId == "" || typ == "" {
+		return nil
+	}
+	var other dto.Invoice
+	err := tx.Select("id").Where("order_id = ? AND type = ? AND id <> ?", orderId, typ, exceptId).First(&other).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	name := "DP"
+	if typ == "pelunasan" {
+		name = "Pelunasan"
+	}
+	return batchError{http.StatusConflict, fmt.Sprintf("Order %s already has a %s invoice (%s). Open that one instead.", orderId, name, other.Id)}
 }
 
 // syncOrderInvoices brings an order's invoices in line with its items: the
@@ -156,15 +180,35 @@ func checkInvoiceLink(tx *gorm.DB, invoiceId string, lineOrder *string, lineId u
 		return "", batchError{http.StatusBadRequest, fmt.Sprintf("Invoice %s belongs to order %s, not %s", invoiceId, inv.OrderId, *lineOrder)}
 	}
 	if inv.Status == "paid" {
-		var others int64
-		if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ? AND id <> ?", invoiceId, lineId).Count(&others).Error; err != nil {
+		var others struct {
+			N   int64
+			Sum int64
+		}
+		if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ? AND id <> ?", invoiceId, lineId).
+			Select("COUNT(*) AS n, COALESCE(SUM(price), 0) AS sum").Scan(&others).Error; err != nil {
 			return "", err
 		}
-		if others == 0 {
+		if others.N == 0 {
 			return "", batchError{http.StatusConflict, fmt.Sprintf("Invoice %s is already marked paid", invoiceId)}
+		}
+		// A payment in parts adds lines until the amount is covered, not
+		// past it: two people each recording the full payment at once
+		// would otherwise both get in.
+		if others.Sum >= invoiceDue(inv) {
+			return "", batchError{http.StatusConflict, fmt.Sprintf("Invoice %s is already fully paid by its Bukti Kas lines", invoiceId)}
 		}
 	}
 	return inv.OrderId, nil
+}
+
+// invoiceDue is what an invoice asks for: a DP invoice its down payment,
+// any other what's left after it, less the discount (as the app's
+// invoiceAmount, from the stored figures syncOrderInvoices keeps current).
+func invoiceDue(inv dto.Invoice) int64 {
+	if inv.Type == "dp" && inv.DownPayment != nil && *inv.DownPayment > 0 {
+		return *inv.DownPayment
+	}
+	return inv.ArReceivable
 }
 
 // reconcileInvoicePayments sets each listed invoice paid or unpaid from the

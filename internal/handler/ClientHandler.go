@@ -87,15 +87,25 @@ func UpdateClient(c *gin.Context) {
 	}
 
 	if len(updates) > 0 {
-		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+		res := db.Model(&dto.Client{}).Where("id = ?", existing.Id).Updates(updates)
+		if isUniqueViolation(res.Error) {
+			c.JSON(http.StatusConflict, gin.H{"error": "This client already exists"})
+			return
+		}
+		if res.Error != nil {
+			dbError(c, res.Error)
+			return
+		}
+		// Deleted by someone else since it was read.
+		if res.RowsAffected == 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 			return
 		}
 	}
 
 	var updated dto.Client
 	if err := db.Where("id = ?", id).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

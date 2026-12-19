@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -48,24 +49,32 @@ func PostDelivery(c *gin.Context) {
 		return
 	}
 
-	// A cancelled order isn't delivered.
-	if newDeliveries.OrderId != nil && itemRefused(c, db, *newDeliveries.OrderId) {
-		return
-	}
-
-	// As PostOrders: delivery IDs are suggested by clients too, so a clash
-	// answers 409.
-	var conflict dto.Delivery
-	if err := db.Where("id = ?", newDeliveries.Id).First(&conflict).Error; err == nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "A delivery with this ID already exists"})
-		return
-	}
-
-	results := db.Create(&newDeliveries)
-	if results.Error != nil {
-		// Two requests can both pass the precheck; the primary key then lets
-		// only one in.
-		createError(c, results.Error, "A delivery with this ID already exists")
+	// The checks run inside the transaction (it holds the write lock from
+	// its start), so a delivery can't slip onto an order someone is
+	// cancelling at the same moment.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		// A cancelled order isn't delivered.
+		if newDeliveries.OrderId != nil {
+			if err := refuseIfCancelled(tx, *newDeliveries.OrderId); err != nil {
+				return err
+			}
+		}
+		// As PostOrders: delivery IDs are suggested by clients too, so a
+		// clash answers 409.
+		if taken, err := exists(tx, &dto.Delivery{}, newDeliveries.Id); err != nil || taken {
+			if err != nil {
+				return err
+			}
+			return batchError{http.StatusConflict, "A delivery with this ID already exists"}
+		}
+		return tx.Create(&newDeliveries).Error
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "A delivery with this ID already exists"})
+			return
+		}
+		answerTxError(c, err)
 		return
 	}
 	c.JSON(201, newDeliveries)
@@ -112,9 +121,7 @@ func UpdateDelivery(c *gin.Context) {
 	}
 
 	updates := map[string]interface{}{"id": newId}
-	if _, ok := raw["order_id"]; ok && body.OrderId != nil && (existing.OrderId == nil || *existing.OrderId != *body.OrderId) && itemRefused(c, db, *body.OrderId) {
-		return
-	}
+	_, orderSent := raw["order_id"]
 	if _, ok := raw["type"]; ok {
 		updates["type"] = body.Type
 	}
@@ -149,14 +156,80 @@ func UpdateDelivery(c *gin.Context) {
 	// Anchored to the OLD id — this is the fix. Same reasoning as
 	// UpdateOrders: required both to hit the right row and to trigger any
 	// ON UPDATE CASCADE if delivery_item has an FK to this id.
-	if err := db.Model(&dto.Delivery{}).Where("id = ?", existing.Id).Updates(updates).Error; err != nil {
-		dbError(c, err)
+	// The checks run inside the transaction (it holds the write lock from
+	// its start), against the delivery as it is now.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var cur dto.Delivery
+		if err := tx.Where("id = ?", existing.Id).First(&cur).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errChangedElsewhere
+			}
+			return err
+		}
+		if newId != cur.Id {
+			if taken, err := exists(tx, &dto.Delivery{}, newId); err != nil || taken {
+				if err != nil {
+					return err
+				}
+				return batchError{http.StatusConflict, "A delivery with this ID already exists"}
+			}
+		}
+		// Moved to another order: a cancelled one takes no deliveries, and
+		// its lines must not deliver more than that order has.
+		moving := orderSent && body.OrderId != nil && (cur.OrderId == nil || *cur.OrderId != *body.OrderId)
+		var before map[shipKey]int64
+		if moving {
+			if err := refuseIfCancelled(tx, *body.OrderId); err != nil {
+				return err
+			}
+		}
+		res := tx.Model(&dto.Delivery{}).Where("id = ?", cur.Id).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errChangedElsewhere
+		}
+		if !moving {
+			return nil
+		}
+		// What the new order had delivered before these lines arrived.
+		var lines []dto.DeliveryItem
+		if err := tx.Where("delivery_id = ?", newId).Find(&lines).Error; err != nil {
+			return err
+		}
+		before = map[shipKey]int64{}
+		for _, l := range lines {
+			k := shipKeyOf(*body.OrderId, l)
+			if _, seen := before[k]; seen {
+				continue
+			}
+			n, err := shippedTotal(tx, k)
+			if err != nil {
+				return err
+			}
+			var mine int64
+			for _, o := range lines {
+				if shipKeyOf(*body.OrderId, o) == k {
+					mine += int64(o.Amount)
+				}
+			}
+			before[k] = n - mine
+		}
+		return refuseOverShipping(tx, before)
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "A delivery with this ID already exists"})
+			return
+		}
+		answerTxError(c, err)
 		return
 	}
 
 	var updated dto.Delivery
 	if err := db.Where("id = ?", newId).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

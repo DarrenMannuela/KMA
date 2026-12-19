@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func GetOperationItems(c *gin.Context) {
@@ -87,33 +89,48 @@ func UpdateOperationItem(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid item id"})
 		return
 	}
-
-	db := Connect()
-	var existing dto.OperationItem
-	if err := db.First(&existing, "id = ?", id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Operation item not found"})
-		return
-	}
-	originalId := existing.Id
-
-	if err := c.ShouldBindBodyWithJSON(&existing); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
-		return
-	}
-	// Pin the PK back after binding — see UpdateDeliveryItem for why:
-	// a client-sent "id" would otherwise redirect Save()'s WHERE clause
-	// and silently no-op instead of updating this row.
-	existing.Id = originalId
-	if refuseLine(c, &existing) {
+	cols, ok := sentColumns(c, "header_id", "category", "description", "price", "order_id")
+	if !ok {
 		return
 	}
 
-	if err := db.Save(&existing).Error; err != nil {
-		writeError(c, err, "Update failed")
+	// Read, apply what was sent and write inside one transaction (it holds
+	// the write lock from its start), and write only the columns sent: a
+	// line deleted meanwhile is reported instead of being written back
+	// into existence, and two people editing different fields of a line
+	// don't undo each other.
+	var line dto.OperationItem
+	err = Connect().Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&line, "id = ?", id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return batchError{http.StatusNotFound, "Operation item not found"}
+			}
+			return err
+		}
+		if err := c.ShouldBindBodyWithJSON(&line); err != nil {
+			return batchError{http.StatusBadRequest, "Invalid JSON"}
+		}
+		line.Id = uint(id)
+		if msg := lineError(&line); msg != "" {
+			return batchError{http.StatusBadRequest, msg}
+		}
+		if len(cols) == 0 {
+			return nil
+		}
+		res := tx.Model(&dto.OperationItem{}).Where("id = ?", id).Select(cols).Updates(&line)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errChangedElsewhere
+		}
+		return nil
+	})
+	if err != nil {
+		answerTxError(c, err)
 		return
 	}
-
-	c.JSON(http.StatusOK, existing)
+	c.JSON(http.StatusOK, line)
 }
 
 func DeleteOperationItem(c *gin.Context) {

@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"regexp"
@@ -61,6 +63,28 @@ func createError(c *gin.Context, err error, dupMsg string) {
 }
 
 const missingLinkMsg = "It points at a record that no longer exists. Refresh the page and try again."
+
+// changedElsewhereMsg answers a save whose record someone else renamed or
+// deleted after this person opened it.
+const changedElsewhereMsg = "Someone else renamed or deleted this in the meantime. Refresh the page and try again."
+
+var errChangedElsewhere = batchError{http.StatusConflict, changedElsewhereMsg}
+
+// answerTxError answers an error from a write transaction: a batchError or
+// a cancelled order with its own status and message, a link to something
+// that doesn't exist as 400, anything else as a database error.
+func answerTxError(c *gin.Context, err error) {
+	var be batchError
+	var ce cancelledOrderError
+	switch {
+	case errors.As(err, &be):
+		c.JSON(be.status, gin.H{"error": be.msg})
+	case errors.As(err, &ce):
+		c.JSON(http.StatusConflict, gin.H{"error": ce.Error()})
+	default:
+		writeError(c, err, "A database error occurred")
+	}
+}
 
 // writeError answers a failed insert or update that has no duplicate to
 // report: 400 for a link to something that doesn't exist (a line saved
@@ -165,6 +189,15 @@ func amountError(n int64) string {
 }
 
 // invoiceMoneyError checks an invoice's down payment and discount, when sent.
+// invoiceTypeError is the message for an invoice type other than DP or
+// Pelunasan (a full invoice is a DP of 0), or "".
+func invoiceTypeError(typ string) string {
+	if typ != "dp" && typ != "pelunasan" {
+		return "Invoice type must be DP or Pelunasan"
+	}
+	return ""
+}
+
 func invoiceMoneyError(downPayment, discount *int64) string {
 	for _, v := range []*int64{downPayment, discount} {
 		if v != nil && (*v < 0 || *v > maxAmount) {
@@ -214,4 +247,22 @@ func refuseLine(c *gin.Context, line any) bool {
 		return true
 	}
 	return false
+}
+
+// sentColumns lists which of the allowed columns a JSON body sends (its
+// keys are the columns' JSON names). It answers 400 and returns false for
+// a body that isn't a JSON object.
+func sentColumns(c *gin.Context, allowed ...string) ([]string, bool) {
+	var raw map[string]json.RawMessage
+	if err := c.ShouldBindBodyWithJSON(&raw); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
+		return nil, false
+	}
+	cols := make([]string, 0, len(allowed))
+	for _, k := range allowed {
+		if _, ok := raw[k]; ok {
+			cols = append(cols, k)
+		}
+	}
+	return cols, true
 }

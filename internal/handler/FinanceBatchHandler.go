@@ -21,7 +21,7 @@ type FinanceBatch struct {
 	// missing and otherwise left as they are (adding lines to a Kas Bon).
 	NewHeaders       []dto.FinanceHeader  `json:"new_headers"`
 	Headers          []dto.FinanceHeader  `json:"headers"`
-	HeaderUpdate     []dto.FinanceHeader  `json:"header_update"` // new date and description
+	HeaderUpdate     []headerPatch        `json:"header_update"` // new date and/or description
 	ProductionCreate []dto.ProductionItem `json:"production_create"`
 	OperationCreate  []dto.OperationItem  `json:"operation_create"`
 	ProductionUpdate []ItemPatch          `json:"production_update"`
@@ -31,6 +31,30 @@ type FinanceBatch struct {
 }
 
 // ItemPatch changes some fields of one line; fields not listed keep their value.
+// headerPatch changes a Kas Bon's or Bukti Kas's date and/or description:
+// only the fields sent, so someone changing the date doesn't put back the
+// description as it was when they opened the page.
+type headerPatch struct {
+	Id          string  `json:"id"`
+	Date        *string `json:"date"`
+	Description *string `json:"description"`
+}
+
+// updates is the columns to write; it refuses an emptied date.
+func (h headerPatch) updates(kind string) (map[string]interface{}, error) {
+	u := map[string]interface{}{}
+	if h.Date != nil {
+		if strings.TrimSpace(*h.Date) == "" {
+			return nil, badBatch("%s %s needs a date", kind, h.Id)
+		}
+		u["date"] = *h.Date
+	}
+	if h.Description != nil {
+		u["description"] = *h.Description
+	}
+	return u, nil
+}
+
 type ItemPatch struct {
 	Id     uint                       `json:"id"`
 	Fields map[string]json.RawMessage `json:"fields"`
@@ -112,7 +136,7 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 	touched := map[string]bool{} // headers that lost a line
 	// A pasted or imported sheet has hundreds of lines under a few Kas Bons
 	// and suppliers: each is looked up once, not once per line.
-	needHeader, needSupplier := cachedCheck(needHeader), cachedCheck(needSupplier)
+	needHeader, needSupplier, needOrder := cachedCheck(needHeader), cachedCheck(needSupplier), cachedCheck(needOrder)
 	for _, h := range b.NewHeaders {
 		if err := createHeader(tx, h, true, res); err != nil {
 			return err
@@ -129,12 +153,14 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 		if err := tx.Where("id = ?", h.Id).First(&before).Error; err != nil {
 			return batchError{http.StatusNotFound, fmt.Sprintf("Kas Bon %s not found", h.Id)}
 		}
-		if h.Date == "" {
-			return badBatch("Kas Bon %s needs a date", h.Id)
-		}
-		if err := tx.Model(&dto.FinanceHeader{}).Where("id = ?", h.Id).
-			Updates(map[string]interface{}{"date": h.Date, "description": h.Description}).Error; err != nil {
+		u, err := h.updates("Kas Bon")
+		if err != nil {
 			return err
+		}
+		if len(u) > 0 {
+			if err := tx.Model(&dto.FinanceHeader{}).Where("id = ?", h.Id).Updates(u).Error; err != nil {
+				return err
+			}
 		}
 		res.HeadersBefore = append(res.HeadersBefore, before)
 	}
@@ -149,6 +175,9 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 		if msg := lineError(&item); msg != "" {
 			return badBatch("%s", msg)
 		}
+		if err := needOrder(tx, orderRef(item.OrderId)); err != nil {
+			return err
+		}
 		item.Header, item.Supplier = dto.FinanceHeader{}, dto.Supplier{}
 		if err := tx.Omit("Header", "Supplier").Create(&item).Error; err != nil {
 			return err
@@ -162,6 +191,9 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 		if msg := lineError(&item); msg != "" {
 			return badBatch("%s", msg)
 		}
+		if err := needOrder(tx, orderRef(item.OrderId)); err != nil {
+			return err
+		}
 		item.Header = dto.FinanceHeader{}
 		if err := tx.Omit("Header").Create(&item).Error; err != nil {
 			return err
@@ -174,7 +206,7 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 		if err := tx.Where("id = ?", p.Id).First(&before).Error; err != nil {
 			return batchError{http.StatusNotFound, fmt.Sprintf("Production line %d not found", p.Id)}
 		}
-		if err := patchItem(tx, &dto.ProductionItem{}, p, productionFields, needHeader); err != nil {
+		if err := patchItem(tx, &dto.ProductionItem{}, p, productionFields, needHeader, needOrder); err != nil {
 			return err
 		}
 		res.ProductionBefore = append(res.ProductionBefore, before)
@@ -184,7 +216,7 @@ func applyBatch(tx *gorm.DB, b *FinanceBatch, res *FinanceBatchResult) error {
 		if err := tx.Where("id = ?", p.Id).First(&before).Error; err != nil {
 			return batchError{http.StatusNotFound, fmt.Sprintf("Operation line %d not found", p.Id)}
 		}
-		if err := patchItem(tx, &dto.OperationItem{}, p, operationFields, needHeader); err != nil {
+		if err := patchItem(tx, &dto.OperationItem{}, p, operationFields, needHeader, needOrder); err != nil {
 			return err
 		}
 		res.OperationBefore = append(res.OperationBefore, before)
@@ -296,7 +328,7 @@ func needHeader(tx *gorm.DB, id string) error {
 // needHeaderFn must check the header table model's own header_id actually
 // refers to (Kas Bon vs Bukti Kas have separate, non-interchangeable
 // header tables).
-func patchItem(tx *gorm.DB, model interface{}, p ItemPatch, allowed map[string]func() interface{}, needHeaderFn func(*gorm.DB, string) error) error {
+func patchItem(tx *gorm.DB, model interface{}, p ItemPatch, allowed map[string]func() interface{}, needHeaderFn func(*gorm.DB, string) error, needOrderFn func(*gorm.DB, string) error) error {
 	updates := map[string]interface{}{}
 	for k, raw := range p.Fields {
 		mk, ok := allowed[k]
@@ -336,7 +368,37 @@ func patchItem(tx *gorm.DB, model interface{}, p ItemPatch, allowed map[string]f
 			return err
 		}
 	}
+	if id, ok := updates["order_id"].(*string); ok {
+		if err := needOrderFn(tx, orderRef(id)); err != nil {
+			return err
+		}
+	}
 	return tx.Model(model).Where("id = ?", p.Id).Updates(updates).Error
+}
+
+// orderRef is a line's order id, "" for none.
+func orderRef(id *string) string {
+	if id == nil {
+		return ""
+	}
+	return strings.TrimSpace(*id)
+}
+
+// needOrder refuses a line linked to an order that isn't there (deleted
+// while the Kas Bon was open). Cost lines link an order without a foreign
+// key, so nothing else would catch it. No order is fine.
+func needOrder(tx *gorm.DB, id string) error {
+	if id == "" {
+		return nil
+	}
+	ok, err := exists(tx, &dto.Orders{}, id)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return badBatch("Order %s doesn't exist", id)
+	}
+	return nil
 }
 
 // cachedCheck remembers which ids a check has already passed within one

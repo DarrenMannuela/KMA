@@ -121,7 +121,7 @@ func UpdateBuktiKasHeader(c *gin.Context) {
 
 	var updated dto.BuktiKasHeader
 	if err := db.Where("id = ?", newId).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

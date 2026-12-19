@@ -91,15 +91,21 @@ func UpdateSupplier(c *gin.Context) {
 	// No "id": a supplier's id isn't client-set.
 
 	if len(updates) > 0 {
-		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+		res := db.Model(&dto.Supplier{}).Where("id = ?", existing.Id).Updates(updates)
+		if res.Error != nil {
+			dbError(c, res.Error)
+			return
+		}
+		// Deleted by someone else since it was read.
+		if res.RowsAffected == 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 			return
 		}
 	}
 
 	var updated dto.Supplier
 	if err := db.Where("id = ?", id).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)

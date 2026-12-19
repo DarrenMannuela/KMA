@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/DarrenMannuela/KMA/dto"
@@ -24,84 +26,238 @@ func GetDeliveryItem(c *gin.Context) {
 }
 
 func PostDeliveryItem(c *gin.Context) {
-	var newDeliveryItems dto.DeliveryItem
+	var line dto.DeliveryItem
 	db := Connect()
 
-	if err := c.ShouldBindBodyWithJSON(&newDeliveryItems); err != nil {
+	if err := c.ShouldBindBodyWithJSON(&line); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
 	}
-
-	if deliveryLineRefused(c, db, &newDeliveryItems) {
-		return
-	}
-
-	results := db.Create(&newDeliveryItems)
-	if results.Error != nil {
-		writeError(c, results.Error, "Database insert failed")
-		return
-	}
-	c.JSON(201, newDeliveryItems)
-}
-
-// deliveryLineRefused answers for a delivery line that can't be saved: a
-// quantity out of range (the same limits as an order's items), or a new
-// line on a delivery whose order is cancelled — a cancelled order takes no
-// new deliveries, so it takes no new lines on its old ones either. A
-// delivery that isn't there is left to the foreign key (400).
-func deliveryLineRefused(c *gin.Context, db *gorm.DB, line *dto.DeliveryItem) bool {
 	if msg := qtyError(line.Amount); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
-		return true
+		return
 	}
+
+	// The checks run inside the transaction (it holds the write lock from
+	// its start): two people adding the last pieces of an item at once are
+	// taken one after the other, and the second is told there's nothing
+	// left to deliver.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := refuseCancelledDelivery(tx, line.DeliveryId); err != nil {
+			return err
+		}
+		before, err := shippedBefore(tx, []dto.DeliveryItem{line})
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(&line).Error; err != nil {
+			return err
+		}
+		return refuseOverShipping(tx, before)
+	})
+	if err != nil {
+		answerTxError(c, err)
+		return
+	}
+	c.JSON(201, line)
+}
+
+// refuseCancelledDelivery refuses a new line on a delivery whose order is
+// cancelled: a cancelled order takes no new deliveries, so it takes no new
+// lines on its old ones either. A delivery that isn't there is left to the
+// foreign key (400).
+func refuseCancelledDelivery(tx *gorm.DB, deliveryId string) error {
+	orderId, err := deliveryOrder(tx, deliveryId)
+	if err != nil || orderId == "" {
+		return err
+	}
+	return refuseIfCancelled(tx, orderId)
+}
+
+// deliveryOrder is the order a delivery is for, or "" (an SJ, or no such
+// delivery).
+func deliveryOrder(tx *gorm.DB, deliveryId string) (string, error) {
 	var d dto.Delivery
-	err := db.Select("id", "order_id").Where("id = ?", line.DeliveryId).First(&d).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false
+	err := tx.Select("id", "order_id").Where("id = ?", deliveryId).First(&d).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && d.OrderId == nil) {
+		return "", nil
 	}
 	if err != nil {
-		dbError(c, err)
-		return true
+		return "", err
 	}
-	return d.OrderId != nil && itemRefused(c, db, *d.OrderId)
+	return *d.OrderId, nil
+}
+
+// ── Not delivering more than was ordered ──
+//
+// A DO line delivers some of an order's item, matched by name and size as
+// the app's "left to deliver" does. A write may not take the delivered
+// total of an item past what the order has; a line that matches no item on
+// the order (something extra, a document) isn't counted. Totals already
+// over (an item's quantity lowered after it was delivered) don't block
+// edits that leave them no higher.
+
+type shipKey struct{ order, name, size string }
+
+func shipKeyOf(orderId string, line dto.DeliveryItem) shipKey {
+	size := ""
+	if line.Size != nil {
+		size = *line.Size
+	}
+	return shipKey{orderId, line.ItemName, size}
+}
+
+func shippedTotal(tx *gorm.DB, k shipKey) (int64, error) {
+	var n int64
+	err := tx.Table("delivery_items AS di").Joins("JOIN deliveries AS d ON d.id = di.delivery_id").
+		Where("d.order_id = ? AND di.item_name = ? AND COALESCE(di.size, '') = ?", k.order, k.name, k.size).
+		Select("COALESCE(SUM(di.amount), 0)").Scan(&n).Error
+	return n, err
+}
+
+// shippedBefore records, for each line's item, how much was delivered
+// before the write.
+func shippedBefore(tx *gorm.DB, lines []dto.DeliveryItem) (map[shipKey]int64, error) {
+	out := map[shipKey]int64{}
+	for _, l := range lines {
+		orderId, err := deliveryOrder(tx, l.DeliveryId)
+		if err != nil {
+			return nil, err
+		}
+		if orderId == "" {
+			continue
+		}
+		k := shipKeyOf(orderId, l)
+		if _, seen := out[k]; seen {
+			continue
+		}
+		n, err := shippedTotal(tx, k)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = n
+	}
+	return out, nil
+}
+
+// refuseOverShipping, run after the write, refuses it if it took an item's
+// delivered total past the order's quantity.
+func refuseOverShipping(tx *gorm.DB, before map[shipKey]int64) error {
+	for k, was := range before {
+		var ordered struct {
+			N   int64
+			Sum int64
+		}
+		if err := tx.Model(&dto.Items{}).
+			Where("order_id = ? AND item_name = ? AND COALESCE(size, '') = ?", k.order, k.name, k.size).
+			Select("COUNT(*) AS n, COALESCE(SUM(amount), 0) AS sum").Scan(&ordered).Error; err != nil {
+			return err
+		}
+		if ordered.N == 0 {
+			continue
+		}
+		now, err := shippedTotal(tx, k)
+		if err != nil {
+			return err
+		}
+		if now > ordered.Sum && now > was {
+			label := k.name
+			if k.size != "" {
+				label += " " + k.size
+			}
+			return batchError{http.StatusConflict, fmt.Sprintf("Order %s has %d of %s, and this would deliver %d in all. Lower the quantity.", k.order, ordered.Sum, label, now)}
+		}
+	}
+	return nil
 }
 
 func UpdateDeliveryItem(c *gin.Context) {
 	id := c.Param("id")
 	db := Connect()
 
-	// Load first, then bind: only the fields sent overwrite the row.
-	var existing dto.DeliveryItem
-	if result := db.Where("id = ?", id).First(&existing); result.Error != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Item Order not found"})
-		return
-	}
-	originalId := existing.Id
-	originalDelivery := existing.DeliveryId
-
-	if err := c.ShouldBindBodyWithJSON(&existing); err != nil {
+	// Which fields this edit sends; the others stay as they are now in the
+	// database (not as they were when the editor opened), so two people
+	// changing different fields of a line don't undo each other.
+	var raw map[string]json.RawMessage
+	if err := c.ShouldBindBodyWithJSON(&raw); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
 	}
-	// Pin the id back: a stray "id" in the body would make Save() update the
-	// wrong row (or none).
-	existing.Id = originalId
+	var body dto.DeliveryItem
+	if err := c.ShouldBindBodyWithJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
+		return
+	}
+	updates := map[string]interface{}{}
+	if _, ok := raw["delivery_id"]; ok {
+		updates["delivery_id"] = body.DeliveryId
+	}
+	if _, ok := raw["item_name"]; ok {
+		updates["item_name"] = body.ItemName
+	}
+	if _, ok := raw["size"]; ok {
+		updates["size"] = body.Size
+	}
+	if _, ok := raw["amount"]; ok {
+		if msg := qtyError(body.Amount); msg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+			return
+		}
+		updates["amount"] = body.Amount
+	}
+	if _, ok := raw["box_number"]; ok {
+		updates["box_number"] = body.BoxNumber
+	}
 
-	// Quantity always; the cancelled-order check only when the line moves to
-	// another delivery (editing a line already on it stays possible).
-	if msg := qtyError(existing.Amount); msg != "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+	var updated dto.DeliveryItem
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var cur dto.DeliveryItem
+		if err := tx.Where("id = ?", id).First(&cur).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return batchError{http.StatusNotFound, "Item Order not found"}
+			}
+			return err
+		}
+		next := cur
+		if v, ok := updates["delivery_id"]; ok {
+			next.DeliveryId = v.(string)
+		}
+		if v, ok := updates["item_name"]; ok {
+			next.ItemName = v.(string)
+		}
+		if _, ok := updates["size"]; ok {
+			next.Size = body.Size
+		}
+		// The cancelled-order check only when the line moves to another
+		// delivery (editing a line already on it stays possible).
+		if next.DeliveryId != cur.DeliveryId {
+			if err := refuseCancelledDelivery(tx, next.DeliveryId); err != nil {
+				return err
+			}
+		}
+		before, err := shippedBefore(tx, []dto.DeliveryItem{next})
+		if err != nil {
+			return err
+		}
+		if len(updates) > 0 {
+			res := tx.Model(&dto.DeliveryItem{}).Where("id = ?", cur.Id).Updates(updates)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return errChangedElsewhere
+			}
+		}
+		if err := refuseOverShipping(tx, before); err != nil {
+			return err
+		}
+		return tx.Where("id = ?", cur.Id).First(&updated).Error
+	})
+	if err != nil {
+		answerTxError(c, err)
 		return
 	}
-	if existing.DeliveryId != originalDelivery && deliveryLineRefused(c, db, &existing) {
-		return
-	}
-
-	if result := db.Save(&existing); result.Error != nil {
-		writeError(c, result.Error, "Update failed")
-		return
-	}
-	c.JSON(http.StatusOK, existing)
+	c.JSON(http.StatusOK, updated)
 }
 
 // DeleteDeliveryItem removes one line of a DO/SJ, keeping it in the trash

@@ -33,11 +33,55 @@ type orderSnapshot struct {
 	ProductionLinks []uint             `json:"production_links"` // Kas Bon lines the delete unlinked
 	OperationLinks  []uint             `json:"operation_links"`
 	BuktiKasLinks   []uint             `json:"bukti_kas_links,omitempty"` // Bukti Kas lines the delete unlinked
+	PaidBy          []paidLink         `json:"paid_by,omitempty"`         // Bukti Kas lines that paid its invoices
 }
 
 type invoiceSnapshot struct {
 	Invoice dto.Invoice `json:"invoice"`
-	Sheet   *savedSheet `json:"sheet,omitempty"` // its print-page formatting, if any
+	Sheet   *savedSheet `json:"sheet,omitempty"`   // its print-page formatting, if any
+	PaidBy  []paidLink  `json:"paid_by,omitempty"` // Bukti Kas lines that paid it
+}
+
+// paidLink is a Bukti Kas line that paid an invoice. Deleting the invoice
+// unlinks the line (the cash still came in); Undo links it back, so the
+// invoice comes back paid by it rather than paid with nothing behind it.
+type paidLink struct {
+	Line      uint   `json:"line"`
+	InvoiceId string `json:"invoice_id"`
+}
+
+func paidLinksOf(tx *gorm.DB, invoiceIds []string) ([]paidLink, error) {
+	if len(invoiceIds) == 0 {
+		return nil, nil
+	}
+	var rows []dto.BuktiKasItem
+	if err := tx.Select("id", "invoice_id").Where("invoice_id IN ?", invoiceIds).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]paidLink, 0, len(rows))
+	for _, r := range rows {
+		if r.InvoiceId != nil {
+			out = append(out, paidLink{Line: r.Id, InvoiceId: *r.InvoiceId})
+		}
+	}
+	return out, nil
+}
+
+// relinkPaid points the lines back at their invoices — only lines still
+// unlinked (one linked elsewhere since keeps that link) — then sets each
+// invoice paid or unpaid from what links it now.
+func relinkPaid(tx *gorm.DB, links []paidLink) error {
+	if len(links) == 0 {
+		return nil
+	}
+	touched := map[string]bool{}
+	for _, l := range links {
+		if err := tx.Model(&dto.BuktiKasItem{}).Where("id = ? AND invoice_id IS NULL", l.Line).Update("invoice_id", l.InvoiceId).Error; err != nil {
+			return err
+		}
+		touched[l.InvoiceId] = true
+	}
+	return reconcileInvoicePayments(tx, touched)
 }
 
 // savedSheet is an invoice's formatting as a snapshot keeps it (dto.InvoiceSheet
@@ -121,6 +165,11 @@ func snapshotOrder(tx *gorm.DB, id string) (orderSnapshot, error) {
 			return s, err
 		}
 		s.InvoiceSheets = sheets
+		paid, err := paidLinksOf(tx, ids)
+		if err != nil {
+			return s, err
+		}
+		s.PaidBy = paid
 	}
 	if err := tx.Where("order_id = ?", id).Find(&s.Deliveries).Error; err != nil {
 		return s, err
@@ -149,6 +198,11 @@ func snapshotInvoice(tx *gorm.DB, id string) (invoiceSnapshot, error) {
 	if err := tx.Where("id = ?", id).First(&s.Invoice).Error; err != nil {
 		return s, err
 	}
+	paid, err := paidLinksOf(tx, []string{id})
+	if err != nil {
+		return s, err
+	}
+	s.PaidBy = paid
 	sheets, err := sheetsOf(tx, []string{id})
 	if err != nil {
 		return s, err
@@ -372,7 +426,7 @@ func restoreOrder(tx *gorm.DB, s orderSnapshot) error {
 			return err
 		}
 	}
-	return nil
+	return relinkPaid(tx, s.PaidBy)
 }
 
 func restoreInvoice(tx *gorm.DB, s invoiceSnapshot) error {
@@ -388,13 +442,35 @@ func restoreInvoice(tx *gorm.DB, s invoiceSnapshot) error {
 		}
 		return restoreConflict{fmt.Sprintf("Order %s no longer exists; put it back first.", s.Invoice.OrderId)}
 	}
+	// The order may have been given another invoice of this type since.
+	if err := refuseSecondInvoice(tx, s.Invoice.OrderId, s.Invoice.Type, s.Invoice.Id); err != nil {
+		var be batchError
+		if errors.As(err, &be) {
+			return restoreConflict{be.msg}
+		}
+		return err
+	}
 	if err := insert(tx, []dto.Invoice{s.Invoice}); err != nil {
 		return err
 	}
 	if s.Sheet != nil {
-		return putSheets(tx, []savedSheet{*s.Sheet})
+		if err := putSheets(tx, []savedSheet{*s.Sheet}); err != nil {
+			return err
+		}
 	}
-	return nil
+	if err := relinkPaid(tx, s.PaidBy); err != nil {
+		return err
+	}
+	// Its figures were frozen when it was deleted; the order's items may
+	// have changed since. An order with no items has no sum to follow.
+	var items int64
+	if err := tx.Model(&dto.Items{}).Where("order_id = ?", s.Invoice.OrderId).Count(&items).Error; err != nil {
+		return err
+	}
+	if items == 0 {
+		return nil
+	}
+	return syncOrderInvoices(tx, s.Invoice.OrderId)
 }
 
 func restoreDelivery(tx *gorm.DB, s deliverySnapshot) error {
@@ -418,7 +494,15 @@ func restoreDelivery(tx *gorm.DB, s deliverySnapshot) error {
 	if err := insert(tx, []dto.Delivery{s.Delivery}); err != nil {
 		return err
 	}
-	return insert(tx, s.Items)
+	// The order may have been delivered by other DOs since.
+	before, err := shippedBefore(tx, s.Items)
+	if err != nil {
+		return err
+	}
+	if err := insert(tx, s.Items); err != nil {
+		return err
+	}
+	return refuseOverShipping(tx, before)
 }
 
 // restoreDeliveryItem puts one DO/SJ line back on its delivery.
@@ -429,7 +513,14 @@ func restoreDeliveryItem(tx *gorm.DB, line dto.DeliveryItem) error {
 		}
 		return restoreConflict{fmt.Sprintf("Delivery %s no longer exists; put it back first.", line.DeliveryId)}
 	}
-	return insert(tx, []dto.DeliveryItem{line})
+	before, err := shippedBefore(tx, []dto.DeliveryItem{line})
+	if err != nil {
+		return err
+	}
+	if err := insert(tx, []dto.DeliveryItem{line}); err != nil {
+		return err
+	}
+	return refuseOverShipping(tx, before)
 }
 
 func restoreClient(tx *gorm.DB, s clientSnapshot) error {
@@ -539,18 +630,29 @@ func RestoreDeleted(c *gin.Context) {
 	id := c.Param("id")
 	db := Connect()
 	var rec dto.DeletedRecord
-	if err := db.Where("id = ?", id).First(&rec).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "There's nothing to put back: it was already restored, or deleted too long ago."})
-		return
-	}
+	// Read inside the transaction: two Undo clicks (or two people) at once
+	// are taken one after the other, and the second finds nothing left to
+	// put back instead of failing on the first one's rows.
+	errNothing := errors.New("nothing to restore")
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ?", id).First(&rec).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNothing
+			}
+			return err
+		}
 		if err := restoreRecord(tx, rec); err != nil {
 			return err
 		}
 		return tx.Delete(&rec).Error
 	})
 	var conflict restoreConflict
+	var refusedBy batchError
 	switch {
+	case errors.As(err, &refusedBy):
+		c.JSON(refusedBy.status, gin.H{"error": refusedBy.msg})
+	case errors.Is(err, errNothing):
+		c.JSON(http.StatusNotFound, gin.H{"error": "There's nothing to put back: it was already restored, or deleted too long ago."})
 	case errors.As(err, &conflict):
 		c.JSON(http.StatusConflict, gin.H{"error": conflict.msg})
 	case err != nil && strings.Contains(err.Error(), "UNIQUE"):

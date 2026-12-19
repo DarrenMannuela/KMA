@@ -45,7 +45,12 @@ func GetInvoiceSheet(c *gin.Context) {
 	c.JSON(http.StatusOK, invoiceSheetResponse{InvoiceId: id, Settings: json.RawMessage(row.Settings), UpdatedAt: &row.UpdatedAt})
 }
 
-// PutInvoiceSheet saves ?invoice_id=…'s layout for everyone: {"settings": {...}}.
+// PutInvoiceSheet saves ?invoice_id=…'s layout for everyone:
+// {"settings": {...}, "base": "<updated_at it was based on>" | null}.
+// With "base", the save only goes through if the layout is still the one
+// the editor loaded (null: none saved yet); otherwise it answers 409 with
+// the layout as it is now, so one person's formatting doesn't silently
+// wipe another's. Without "base" (older pages) it saves as before.
 func PutInvoiceSheet(c *gin.Context) {
 	id := strings.TrimSpace(c.Query("invoice_id"))
 	if id == "" {
@@ -53,12 +58,9 @@ func PutInvoiceSheet(c *gin.Context) {
 		return
 	}
 	db := Connect()
-	if err := db.Where("id = ?", id).First(&dto.Invoice{}).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "No invoice with that id"})
-		return
-	}
 	var body struct {
 		Settings json.RawMessage `json:"settings"`
+		Base     json.RawMessage `json:"base"`
 	}
 	if err := c.ShouldBindBodyWithJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
@@ -79,26 +81,76 @@ func PutInvoiceSheet(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "settings must be an object"})
 		return
 	}
-	// Nothing set (every part empty, e.g. after Clear all formatting): the
-	// invoice is back to the defaults, so its row goes rather than storing
-	// an empty layout.
-	if allEmpty(asObject) {
-		if err := db.Where("invoice_id = ?", id).Delete(&dto.InvoiceSheet{}).Error; err != nil {
-			dbError(c, err)
+	checkBase := len(body.Base) > 0
+	var base *time.Time
+	if checkBase && string(body.Base) != "null" {
+		var t time.Time
+		if err := json.Unmarshal(body.Base, &t); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 			return
 		}
-		c.JSON(http.StatusOK, invoiceSheetResponse{InvoiceId: id, Settings: json.RawMessage("null")})
-		return
+		base = &t
 	}
-	row := dto.InvoiceSheet{InvoiceId: id, Settings: compact.String(), UpdatedAt: time.Now()}
-	if err := db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "invoice_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"settings", "updated_at"}),
-	}).Create(&row).Error; err != nil {
-		dbError(c, err)
-		return
+
+	// The invoice check and the write share one transaction (it holds the
+	// write lock from its start): a save landing just after the invoice was
+	// deleted is refused instead of leaving a layout with no invoice.
+	resp := invoiceSheetResponse{InvoiceId: id, Settings: json.RawMessage("null")}
+	var conflict *invoiceSheetResponse
+	errConflict := errors.New("layout changed")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if ok, err := exists(tx, &dto.Invoice{}, id); err != nil || !ok {
+			if err != nil {
+				return err
+			}
+			return batchError{http.StatusNotFound, "No invoice with that id"}
+		}
+		if checkBase {
+			var cur dto.InvoiceSheet
+			err := tx.Where("invoice_id = ?", id).First(&cur).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			found := err == nil
+			same := (!found && base == nil) || (found && base != nil && cur.UpdatedAt.Equal(*base))
+			if !same {
+				conflict = &invoiceSheetResponse{InvoiceId: id, Settings: json.RawMessage("null")}
+				if found {
+					conflict.Settings = json.RawMessage(cur.Settings)
+					conflict.UpdatedAt = &cur.UpdatedAt
+				}
+				return errConflict
+			}
+		}
+		// Nothing set (every part empty, e.g. after Clear all formatting):
+		// the invoice is back to the defaults, so its row goes rather than
+		// storing an empty layout.
+		if allEmpty(asObject) {
+			return tx.Where("invoice_id = ?", id).Delete(&dto.InvoiceSheet{}).Error
+		}
+		row := dto.InvoiceSheet{InvoiceId: id, Settings: compact.String(), UpdatedAt: time.Now()}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "invoice_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"settings", "updated_at"}),
+		}).Create(&row).Error; err != nil {
+			return err
+		}
+		resp.Settings = json.RawMessage(row.Settings)
+		resp.UpdatedAt = &row.UpdatedAt
+		return nil
+	})
+	switch {
+	case errors.Is(err, errConflict):
+		c.JSON(http.StatusConflict, gin.H{
+			"error":      "Someone else changed this invoice's formatting meanwhile. Their version is shown now; make your change again.",
+			"settings":   conflict.Settings,
+			"updated_at": conflict.UpdatedAt,
+		})
+	case err != nil:
+		answerTxError(c, err)
+	default:
+		c.JSON(http.StatusOK, resp)
 	}
-	c.JSON(http.StatusOK, invoiceSheetResponse{InvoiceId: id, Settings: json.RawMessage(row.Settings), UpdatedAt: &row.UpdatedAt})
 }
 
 // allEmpty says whether every part of a layout is unset: null, "", or an

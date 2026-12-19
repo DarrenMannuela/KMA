@@ -67,16 +67,18 @@ func PostItems(c *gin.Context) {
 	// disagreed with quantity × price went straight into the invoices.
 	newItem.SubTotal = int64(newItem.Amount) * newItem.Price
 
-	if itemRefused(c, db, newItem.OrderId) {
-		return
-	}
-
+	// The cancelled-order check runs inside the transaction (which holds
+	// the write lock from its start), so an item can't slip onto an order
+	// someone is cancelling at the same moment.
 	// Upsert on idx_items_dedupe (order_id, item_name, size, price): the same
 	// item again adds its amount and sub_total to the existing row, atomically,
 	// for every caller. The order's invoices follow the new total in the same
 	// transaction, so a failure never leaves them disagreeing with the items.
 	var final dto.Items
 	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := refuseIfCancelled(tx, newItem.OrderId); err != nil {
+			return err
+		}
 		if err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "order_id"}, {Name: "item_name"}, {Name: "size"}, {Name: "price"},
@@ -98,7 +100,8 @@ func PostItems(c *gin.Context) {
 		return err
 	})
 	if err != nil {
-		dbError(c, err)
+		// An order deleted meanwhile is a missing link (400), not a 500.
+		answerTxError(c, err)
 		return
 	}
 	c.JSON(201, final)
@@ -175,84 +178,96 @@ func UpdateItems(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 			return
 		}
-		updates["sub_total"] = int64(amount) * price
+		// Worked out in the UPDATE itself from whichever of the two wasn't
+		// sent, so a quantity and a price edited at the same moment by two
+		// people still multiply to the row's real sub_total.
+		switch {
+		case amountSent && priceSent:
+			updates["sub_total"] = int64(amount) * price
+		case amountSent:
+			updates["sub_total"] = gorm.Expr("? * price", int64(amount))
+		case priceSent:
+			updates["sub_total"] = gorm.Expr("amount * ?", price)
+		default:
+			updates["sub_total"] = gorm.Expr("amount * price")
+		}
 	}
 
-	// An edit that makes this item equal to another one on the order would
-	// break idx_items_dedupe: answer 409 instead of a 500. Only checked when a
-	// dedupe field changes.
 	_, orderIdChanging := raw["order_id"]
 	_, itemNameChanging := raw["item_name"]
 	_, sizeChanging := raw["size"]
 	_, priceChanging := raw["price"]
+	dupeMsg := "An item with this name, size, and price already exists on this order — adjust the quantity on that row instead of creating a duplicate"
 
-	if orderIdChanging || itemNameChanging || sizeChanging || priceChanging {
-		resultOrderId := existing.OrderId
+	// Everything below reads the row again inside the transaction (it holds
+	// the write lock from its start), so the checks see what is there now:
+	// an order cancelled, or the item deleted, while this edit was open.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var cur dto.Items
+		if err := tx.Where("id = ?", existing.Id).First(&cur).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errChangedElsewhere
+			}
+			return err
+		}
+		newOrder := cur.OrderId
 		if orderIdChanging {
-			resultOrderId = body.OrderId
+			newOrder = body.OrderId
 		}
-		resultItemName := existing.ItemName
-		if itemNameChanging {
-			resultItemName = body.ItemName
+		if err := refuseIfCancelled(tx, cur.OrderId, newOrder); err != nil {
+			return err
 		}
-		resultSize := existing.Size
-		if sizeChanging {
-			resultSize = body.Size
-		}
-		resultPrice := existing.Price
-		if priceChanging {
-			resultPrice = body.Price
-		}
-
-		// A not-found error here is the expected/normal case (no
-		// collision) — only a genuine match (err == nil) is worth acting
-		// on, so this intentionally doesn't treat findErr as fatal.
-		dupe, findErr := findExactItem(db, resultOrderId, resultItemName, resultSize, resultPrice)
-		if findErr == nil && dupe.Id != existing.Id {
-			c.JSON(http.StatusConflict, gin.H{
-				"error": "An item with this name, size, and price already exists on this order — adjust the quantity on that row instead of creating a duplicate",
-			})
-			return
-		}
-	}
-
-	newOrder := existing.OrderId
-	if v, ok := updates["order_id"].(string); ok {
-		newOrder = v
-	}
-	if itemRefused(c, db, existing.OrderId, newOrder) {
-		return
-	}
-
-	if len(updates) > 0 {
-		// The row and its order's invoices (and a previous order's, if it
-		// moved) change together or not at all. db.Model(&existing) anchors
-		// the WHERE clause to existing's primary key, which never changes.
-		err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Model(&existing).Omit("Orders").Updates(updates).Error; err != nil {
-				return err
-			}
-			if err := syncOrderInvoices(tx, existing.OrderId); err != nil {
-				return err
-			}
-			if newOrder != existing.OrderId {
-				return syncOrderInvoices(tx, newOrder)
-			}
+		if len(updates) == 0 {
 			return nil
-		})
-		if err != nil {
-			if isUniqueViolation(err) {
-				c.JSON(http.StatusConflict, gin.H{"error": "An item with this name, size, and price already exists on this order — adjust the quantity on that row instead of creating a duplicate"})
-				return
+		}
+		// An edit that makes this item equal to another one on the order
+		// would break idx_items_dedupe: answer 409 instead of a 500. Only
+		// checked when a dedupe field changes.
+		if orderIdChanging || itemNameChanging || sizeChanging || priceChanging {
+			name, size, price := cur.ItemName, cur.Size, cur.Price
+			if itemNameChanging {
+				name = body.ItemName
 			}
-			dbError(c, err)
+			if sizeChanging {
+				size = body.Size
+			}
+			if priceChanging {
+				price = body.Price
+			}
+			// Not found is the normal case (no collision).
+			if dupe, err := findExactItem(tx, newOrder, name, size, price); err == nil && dupe.Id != cur.Id {
+				return batchError{http.StatusConflict, dupeMsg}
+			}
+		}
+		// The row and its order's invoices (and a previous order's, if it
+		// moved) change together or not at all.
+		res := tx.Model(&dto.Items{}).Where("id = ?", cur.Id).Omit("Orders").Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errChangedElsewhere
+		}
+		if err := syncOrderInvoices(tx, cur.OrderId); err != nil {
+			return err
+		}
+		if newOrder != cur.OrderId {
+			return syncOrderInvoices(tx, newOrder)
+		}
+		return nil
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": dupeMsg})
 			return
 		}
+		answerTxError(c, err)
+		return
 	}
 
 	var updated dto.Items
 	if err := db.Where("id = ?", id).First(&updated).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "update saved but the record could not be reloaded"})
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
 		return
 	}
 	c.JSON(http.StatusOK, updated)
@@ -262,14 +277,20 @@ func DeleteItems(c *gin.Context) {
 	id := c.Param("id")
 	db := Connect()
 
-	var existing dto.Items
-	if err := db.Where("id = ?", id).First(&existing).Error; err == nil && itemRefused(c, db, existing.OrderId) {
-		return
-	}
-
-	// The delete and the invoices following the new total, together.
+	// The cancelled-order check, the delete and the invoices following the
+	// new total, together.
 	var found bool
 	err := db.Transaction(func(tx *gorm.DB) error {
+		var existing dto.Items
+		if err := tx.Where("id = ?", id).First(&existing).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if err := refuseIfCancelled(tx, existing.OrderId); err != nil {
+			return err
+		}
 		result := tx.Where("id = ?", id).Delete(&dto.Items{})
 		if result.Error != nil {
 			return result.Error
@@ -281,7 +302,7 @@ func DeleteItems(c *gin.Context) {
 		return syncOrderInvoices(tx, existing.OrderId)
 	})
 	if err != nil {
-		dbError(c, err)
+		answerTxError(c, err)
 		return
 	}
 	if !found {
