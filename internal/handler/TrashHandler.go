@@ -318,13 +318,16 @@ func trash(tx *gorm.DB, kind, recordId string, snapshot any) (uint64, error) {
 // delete that worked is still a 204, now carrying the restore id.
 func deleteWithTrash(c *gin.Context, kind, id, notFound string, remove func(tx *gorm.DB) (any, error)) {
 	var restoreId uint64
-	err := Connect().Transaction(func(tx *gorm.DB) error {
+	err := connectAs(c).Transaction(func(tx *gorm.DB) error {
 		snap, err := remove(tx)
 		if err != nil {
 			return err
 		}
 		restoreId, err = trash(tx, kind, id, snap)
-		return err
+		if err != nil {
+			return err
+		}
+		return recordDelete(tx, snap)
 	})
 	var refused deleteRefused
 	switch {
@@ -338,6 +341,56 @@ func deleteWithTrash(c *gin.Context, kind, id, notFound string, remove func(tx *
 		c.Header(restoreHeader, strconv.FormatUint(restoreId, 10))
 		c.Status(http.StatusNoContent)
 	}
+}
+
+// recordDelete writes a delete to the history of what it belongs to: an
+// order, invoice or delivery's own, or a delivery line's delivery. (Clients
+// and suppliers have no history.)
+func recordDelete(tx *gorm.DB, snap any) error {
+	switch s := snap.(type) {
+	case orderSnapshot:
+		return record(tx, change{kind: "order", recordId: s.Order.Id, orderId: strPtr(s.Order.Id), action: "deleted"})
+	case invoiceSnapshot:
+		return record(tx, change{kind: "invoice", recordId: s.Invoice.Id, orderId: strPtr(s.Invoice.OrderId), action: "deleted"})
+	case deliverySnapshot:
+		return record(tx, change{kind: "delivery", recordId: s.Delivery.Id, orderId: s.Delivery.OrderId, action: "deleted"})
+	case dto.DeliveryItem:
+		return record(tx, change{kind: "delivery", recordId: s.DeliveryId, orderId: deliveryOrderPtr(tx, s.DeliveryId), action: "line_removed",
+			subject: lineLabel(s.ItemName, s.Size), changes: valuesOf(s, false, "amount", "box_number")})
+	}
+	return nil
+}
+
+// recordRestore writes an Undo to the history of what came back.
+func recordRestore(tx *gorm.DB, rec dto.DeletedRecord) error {
+	switch rec.Kind {
+	case "order":
+		return record(tx, change{kind: "order", recordId: rec.RecordId, orderId: strPtr(rec.RecordId), action: "restored"})
+	case "invoice":
+		var orderId string
+		if err := tx.Model(&dto.Invoice{}).Where("id = ?", rec.RecordId).Pluck("order_id", &orderId).Error; err != nil {
+			return err
+		}
+		return record(tx, change{kind: "invoice", recordId: rec.RecordId, orderId: strPtr(orderId), action: "restored"})
+	case "delivery":
+		return record(tx, change{kind: "delivery", recordId: rec.RecordId, orderId: deliveryOrderPtr(tx, rec.RecordId), action: "restored"})
+	case "delivery_item":
+		var line dto.DeliveryItem
+		if err := json.Unmarshal([]byte(rec.Payload), &line); err != nil {
+			return err
+		}
+		return record(tx, change{kind: "delivery", recordId: line.DeliveryId, orderId: deliveryOrderPtr(tx, line.DeliveryId), action: "line_restored",
+			subject: lineLabel(line.ItemName, line.Size), changes: valuesOf(line, true, "amount", "box_number")})
+	}
+	return nil
+}
+
+// deliveryOrderPtr is the order a delivery is for, or nil (an SJ).
+func deliveryOrderPtr(tx *gorm.DB, deliveryId string) *string {
+	if id, err := deliveryOrder(tx, deliveryId); err == nil && id != "" {
+		return &id
+	}
+	return nil
 }
 
 // insert creates rows exactly as they were (same ids), without touching the
@@ -628,7 +681,7 @@ func restoreRecord(tx *gorm.DB, rec dto.DeletedRecord) error {
 // POST /trash/:id/restore
 func RestoreDeleted(c *gin.Context) {
 	id := c.Param("id")
-	db := Connect()
+	db := connectAs(c)
 	var rec dto.DeletedRecord
 	// Read inside the transaction: two Undo clicks (or two people) at once
 	// are taken one after the other, and the second finds nothing left to
@@ -642,6 +695,9 @@ func RestoreDeleted(c *gin.Context) {
 			return err
 		}
 		if err := restoreRecord(tx, rec); err != nil {
+			return err
+		}
+		if err := recordRestore(tx, rec); err != nil {
 			return err
 		}
 		return tx.Delete(&rec).Error

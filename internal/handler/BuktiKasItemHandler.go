@@ -60,7 +60,7 @@ func GetBuktiKasItemsGrouped(c *gin.Context) {
 func PostBuktiKasItem(c *gin.Context) {
 	var item dto.BuktiKasItem
 
-	db := Connect()
+	db := connectAs(c)
 	if err := c.ShouldBindBodyWithJSON(&item); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
@@ -106,7 +106,7 @@ func UpdateBuktiKasItem(c *gin.Context) {
 		return
 	}
 
-	db := Connect()
+	db := connectAs(c)
 	var existing dto.BuktiKasItem
 	if err := db.First(&existing, "id = ?", id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Bukti Kas item not found"})
@@ -161,7 +161,7 @@ func DeleteBuktiKasItem(c *gin.Context) {
 		return
 	}
 
-	db := Connect()
+	db := connectAs(c)
 	var result *gorm.DB
 	err = db.Transaction(func(tx *gorm.DB) error {
 		var gone []dto.BuktiKasItem

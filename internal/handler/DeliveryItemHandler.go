@@ -27,7 +27,7 @@ func GetDeliveryItem(c *gin.Context) {
 
 func PostDeliveryItem(c *gin.Context) {
 	var line dto.DeliveryItem
-	db := Connect()
+	db := connectAs(c)
 
 	if err := c.ShouldBindBodyWithJSON(&line); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
@@ -53,7 +53,11 @@ func PostDeliveryItem(c *gin.Context) {
 		if err := tx.Create(&line).Error; err != nil {
 			return err
 		}
-		return refuseOverShipping(tx, before)
+		if err := refuseOverShipping(tx, before); err != nil {
+			return err
+		}
+		return record(tx, change{kind: "delivery", recordId: line.DeliveryId, orderId: deliveryOrderPtr(tx, line.DeliveryId), action: "line_added",
+			subject: lineLabel(line.ItemName, line.Size), changes: valuesOf(line, true, "amount", "box_number")})
 	})
 	if err != nil {
 		answerTxError(c, err)
@@ -173,7 +177,7 @@ func refuseOverShipping(tx *gorm.DB, before map[shipKey]int64) error {
 
 func UpdateDeliveryItem(c *gin.Context) {
 	id := c.Param("id")
-	db := Connect()
+	db := connectAs(c)
 
 	// Which fields this edit sends; the others stay as they are now in the
 	// database (not as they were when the editor opened), so two people
@@ -251,13 +255,32 @@ func UpdateDeliveryItem(c *gin.Context) {
 		if err := refuseOverShipping(tx, before); err != nil {
 			return err
 		}
-		return tx.Where("id = ?", cur.Id).First(&updated).Error
+		if err := tx.Where("id = ?", cur.Id).First(&updated).Error; err != nil {
+			return err
+		}
+		return recordDeliveryLineEdit(tx, cur, updated)
 	})
 	if err != nil {
 		answerTxError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, updated)
+}
+
+// recordDeliveryLineEdit writes a line edit to its delivery's history; a
+// line moved to another delivery leaves the one and joins the other.
+func recordDeliveryLineEdit(tx *gorm.DB, before, after dto.DeliveryItem) error {
+	label := lineLabel(before.ItemName, before.Size)
+	if after.DeliveryId != before.DeliveryId {
+		if err := record(tx, change{kind: "delivery", recordId: before.DeliveryId, orderId: deliveryOrderPtr(tx, before.DeliveryId), action: "line_removed",
+			subject: label, changes: valuesOf(before, false, "amount", "box_number")}); err != nil {
+			return err
+		}
+		return record(tx, change{kind: "delivery", recordId: after.DeliveryId, orderId: deliveryOrderPtr(tx, after.DeliveryId), action: "line_added",
+			subject: lineLabel(after.ItemName, after.Size), changes: valuesOf(after, true, "amount", "box_number")})
+	}
+	return record(tx, change{kind: "delivery", recordId: after.DeliveryId, orderId: deliveryOrderPtr(tx, after.DeliveryId), action: "line_changed",
+		subject: label, changes: changedFields(before, after, "item_name", "size", "amount", "box_number")})
 }
 
 // DeleteDeliveryItem removes one line of a DO/SJ, keeping it in the trash

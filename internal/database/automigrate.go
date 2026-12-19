@@ -103,7 +103,7 @@ func AutoMigrate() error {
 	if err != nil {
 		return err
 	}
-	if err := db.AutoMigrate(&dto.Budget{}, &dto.RecurringCost{}, &dto.DeletedRecord{}, &dto.PrintLayout{}, &dto.InvoiceSheet{}); err != nil {
+	if err := db.AutoMigrate(&dto.Budget{}, &dto.RecurringCost{}, &dto.DeletedRecord{}, &dto.PrintLayout{}, &dto.InvoiceSheet{}, &dto.ChangeLog{}); err != nil {
 		return err
 	}
 	// Formatting whose invoice is gone (deleted or renamed before sheets

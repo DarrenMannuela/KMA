@@ -302,10 +302,55 @@ write. `internal/handler/concurrency_test.go` covers these.
   reported for 45 seconds is dropped. Kept in memory only
   (`PresenceHandler.go`), at most 20 tabs per person. The name is the
   account's name from the auth service, or the email's first part.
+- **Who changed what.** Every change to an order (and its items), an invoice
+  or a delivery (and its lines) is written to `change_logs` in the same
+  transaction as the change, so a refused or failed save leaves no entry and
+  a saved one always has one. An entry is who (the auth service's
+  `user_id` and name, kept as they were), when, an action and the fields
+  that changed as `{field, from, to}` with JSON values: `created`, `updated`,
+  `renamed`, `cancelled` / `reactivated` (on the order, and on each unpaid
+  invoice that went with it), `deleted`, `restored` (Undo), `line_added` /
+  `line_changed` / `line_removed` / `line_restored` (the line's name in
+  `subject`), `formatted` (an invoice's print formatting) and `recalculated`
+  (an invoice's total and DP following the order's items). An invoice paid
+  or unpaid by linking a Bukti Kas line in Finance is an `updated` of its
+  `status` and `paid_date`, under the person who linked it. A client or
+  contact is stored by name, not number. One person's changes of the same
+  kind to the same line a moment apart (under 2 minutes) fold into one
+  entry, keeping the first "from"; a field changed back to where it started
+  drops out, and an edit undone altogether leaves nothing. A renamed record
+  takes its history to the new number; a deleted one keeps it, so Undo
+  brings it back with its history.
+  `GET /api/v1/history?kind=order|invoice|delivery&id=…` answers
+  `{"entries": [...], "more": bool}`, newest first, 50 at a time
+  (`limit` 1–200; `before=<entry id>` for the next page). An order's takes
+  in its invoices and deliveries, except `recalculated` (every item change
+  brings one per invoice, burying the change itself; they're on the
+  invoice's own). Write handlers open their transactions with
+  `connectAs(c)`, which carries who's asking into the transaction for
+  `record()`; its context is never cancelled, so a save the browser gave up
+  on still finishes, as before (`HistoryHandler.go`, tested in
+  `HistoryHandler_test.go`). Nothing is pruned: an entry is a few hundred
+  bytes. History starts on 20 Dec 2026; earlier changes weren't recorded.
 - **Undo keeps payments.** Restoring an order or invoice from the bin relinks
   the Bukti Kas lines that paid its invoices (only lines not since linked to
   something else), so the invoice comes back paid. A record already put
   back answers `404` "There's nothing to put back…".
+
+### Lists that haven't changed aren't sent again
+
+Every successful `GET` under `/api/v1` carries an `ETag` (a hash of the
+answer) and `Cache-Control: private, no-cache`. The browser keeps the
+answer and asks again with `If-None-Match`; if the answer would be the
+same, it gets `304 Not Modified` with no body and uses its copy
+(`internal/middleware/etag.go`, after the session check, so only a
+signed-in person's answers are tagged). The pages re-ask for whole lists
+(orders, items, invoices…) whenever something may have changed, and every
+15 seconds while someone else is editing the same record, so most asks
+find nothing new. The answer is still built in full to hash it: this
+saves the network and the phone, not the server. nginx marks the tag weak
+(`W/"…"`) when it compresses an answer; the comparison ignores that.
+Errors, empty answers and writes are left alone.
 
 ## Auth
 
@@ -346,8 +391,14 @@ browsers) are unaffected.
 cp .env.example .env       # set AUTH_INTERNAL_KEY to match KMA-Auth's
 go run ./cmd/server        # needs ./db_data/kma.sqlite (auto-created)
                             # and AUTH_INTERNAL_KEY set to match KMA-Auth
-go test ./...              # the auth check's tests (internal/middleware)
+go test ./...              # every test; each makes its own throwaway database
 ```
+
+**Checks on every push.** `.github/workflows/ci.yml` runs on GitHub for
+each push to `main` and each pull request: `gofmt` (fails on an
+unformatted file), `go vet ./...` and `go test -race ./...`, with the Go
+version from `go.mod`. The tests never see the real database: they run in
+a temporary folder with their own.
 
 Or via Docker Compose (see below) for the full stack including the
 sqlite-db and backup sidecars.
@@ -451,6 +502,26 @@ docker logs kma_backup                                  # when backups ran
 ./backup/restore.sh backups/kma-<date>.sqlite.gz        # put one back
 tar -xzf backups/kma-uploads-<date>.tar.gz -C uploads   # and its photos
 ```
+
+**Practise a restore** (nothing live is touched), every month or so and
+after changing where backups go:
+
+```bash
+./backup/check.sh                                              # newest KMA backup
+./backup/check.sh backups/kma-<date>.sqlite.gz                 # a given one
+./backup/check.sh ../KMA-Auth/auth_backups/auth-<date>.sqlite.gz   # the accounts
+```
+
+It unpacks the backup into a temporary folder and checks that copy:
+SQLite's integrity and foreign-key checks, then every table's row count
+next to the live database's (opened read-only; a few more rows live is
+normal, the live one has moved on). It checks the second copy
+(`BACKUP_COPY_DIR`) is the same file byte for byte, and that the photos
+backup from the same run unpacks. It ends "This backup can be restored." or
+says what's wrong and exits 1. Practised on 20 Dec 2026: the newest KMA
+and auth backups passed, the second copies matched, and the backend
+started on a restored copy, added its new tables, and served all its
+orders, invoices, deliveries, clients and items.
 
 `restore.sh` checks the backup first, asks you to type `yes`, stops the
 backend, moves the current database (with its `-wal`/`-shm` files) to

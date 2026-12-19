@@ -38,7 +38,7 @@ func GetDeliveryByID(c *gin.Context) {
 
 func PostDelivery(c *gin.Context) {
 	var newDeliveries dto.Delivery
-	db := Connect()
+	db := connectAs(c)
 
 	if err := c.ShouldBindBodyWithJSON(&newDeliveries); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
@@ -67,7 +67,10 @@ func PostDelivery(c *gin.Context) {
 			}
 			return batchError{http.StatusConflict, "A delivery with this ID already exists"}
 		}
-		return tx.Create(&newDeliveries).Error
+		if err := tx.Create(&newDeliveries).Error; err != nil {
+			return err
+		}
+		return record(tx, change{kind: "delivery", recordId: newDeliveries.Id, orderId: newDeliveries.OrderId, action: "created"})
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -83,7 +86,7 @@ func PostDelivery(c *gin.Context) {
 
 func UpdateDelivery(c *gin.Context) {
 	id := strings.TrimPrefix(c.Param("id"), "/")
-	db := Connect()
+	db := connectAs(c)
 
 	var existing dto.Delivery
 	if result := db.Where("id = ?", id).First(&existing); result.Error != nil {
@@ -190,6 +193,9 @@ func UpdateDelivery(c *gin.Context) {
 		if res.RowsAffected == 0 {
 			return errChangedElsewhere
 		}
+		if err := recordDeliveryEdit(tx, cur, newId, updates); err != nil {
+			return err
+		}
 		if !moving {
 			return nil
 		}
@@ -233,6 +239,31 @@ func UpdateDelivery(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, updated)
+}
+
+// recordDeliveryEdit writes a delivery edit to its history: a new number,
+// then the fields that changed.
+func recordDeliveryEdit(tx *gorm.DB, before dto.Delivery, newId string, updates map[string]interface{}) error {
+	var after dto.Delivery
+	if err := tx.Where("id = ?", newId).First(&after).Error; err != nil {
+		return err
+	}
+	if newId != before.Id {
+		if err := moveHistory(tx, "delivery", before.Id, newId); err != nil {
+			return err
+		}
+		if err := record(tx, renamed("delivery", before.Id, newId, after.OrderId)); err != nil {
+			return err
+		}
+	}
+	cols := make([]string, 0, len(updates))
+	for col := range updates {
+		if col != "id" {
+			cols = append(cols, col)
+		}
+	}
+	return record(tx, change{kind: "delivery", recordId: newId, orderId: after.OrderId, action: "updated",
+		changes: namedClients(tx, changedFields(before, after, cols...))})
 }
 
 func DeleteDelivery(c *gin.Context) {

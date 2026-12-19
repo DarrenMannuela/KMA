@@ -34,7 +34,7 @@ func GetInvoiceByID(c *gin.Context) {
 
 func PostInvoice(c *gin.Context) {
 	var newInvoice dto.Invoice
-	db := Connect()
+	db := connectAs(c)
 	if err := c.ShouldBindBodyWithJSON(&newInvoice); err != nil {
 		bindError(c, err)
 		return
@@ -73,6 +73,9 @@ func PostInvoice(c *gin.Context) {
 		if err := tx.Create(&newInvoice).Error; err != nil {
 			return err
 		}
+		if err := record(tx, change{kind: "invoice", recordId: newInvoice.Id, orderId: strPtr(newInvoice.OrderId), action: "created"}); err != nil {
+			return err
+		}
 		// The form's total came from the items as they were when it opened;
 		// someone may have changed them since. Like every item change, the
 		// new invoice follows the order's items as they are now (an order
@@ -105,7 +108,7 @@ const invoiceExistsMsg = "An invoice with this ID already exists"
 func UpdateInvoice(c *gin.Context) {
 	id := getID(c)
 	var existing dto.Invoice
-	db := Connect()
+	db := connectAs(c)
 	if err := db.Where("id = ?", id).First(&existing).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Invoice not found"})
 		return
@@ -271,6 +274,9 @@ func UpdateInvoice(c *gin.Context) {
 		if res.RowsAffected == 0 {
 			return errChangedElsewhere
 		}
+		if err := recordInvoiceEdit(tx, cur, newId, updates); err != nil {
+			return err
+		}
 		if newId == cur.Id {
 			return nil
 		}
@@ -301,6 +307,31 @@ func UpdateInvoice(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, updated)
+}
+
+// recordInvoiceEdit writes an invoice edit to its history: a new number,
+// then the fields that changed.
+func recordInvoiceEdit(tx *gorm.DB, before dto.Invoice, newId string, updates map[string]interface{}) error {
+	var after dto.Invoice
+	if err := tx.Where("id = ?", newId).First(&after).Error; err != nil {
+		return err
+	}
+	if newId != before.Id {
+		if err := moveHistory(tx, "invoice", before.Id, newId); err != nil {
+			return err
+		}
+		if err := record(tx, renamed("invoice", before.Id, newId, strPtr(after.OrderId))); err != nil {
+			return err
+		}
+	}
+	cols := make([]string, 0, len(updates))
+	for col := range updates {
+		if col != "id" {
+			cols = append(cols, col)
+		}
+	}
+	return record(tx, change{kind: "invoice", recordId: newId, orderId: strPtr(after.OrderId), action: "updated",
+		changes: changedFields(before, after, cols...)})
 }
 
 func DeleteInvoice(c *gin.Context) {

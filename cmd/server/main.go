@@ -89,6 +89,10 @@ func main() {
 	// with the auth service before it reaches a handler.
 	v1 := r.Group("/api/v1")
 	v1.Use(mw.RequireAuth())
+	// After the session check, so only a signed-in person's answers are
+	// tagged: a list that hasn't changed since the browser last had it is
+	// answered 304 with no body (see middleware/etag.go).
+	v1.Use(mw.ETag())
 	{
 		// Order Entry
 		v1.GET("/order", handler.GetOrders)
@@ -140,6 +144,8 @@ func main() {
 		v1.PUT("/invoice-sheet", handler.PutInvoiceSheet)
 		// Who has which invoice, delivery or order open (in memory; see PresenceHandler.go).
 		v1.POST("/presence", handler.PostPresence)
+		// Who changed what on an order, invoice or delivery (see HistoryHandler.go).
+		v1.GET("/history", handler.GetHistory)
 		// Print layouts: one per document (invoice, kwitansi, sj, do), shared by everyone.
 		v1.GET("/print-layout", handler.GetPrintLayouts)
 		v1.PUT("/print-layout/:type", handler.PutPrintLayout)

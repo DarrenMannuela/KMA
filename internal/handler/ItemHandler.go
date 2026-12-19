@@ -52,7 +52,7 @@ func GetItemsByOrder(c *gin.Context) {
 
 func PostItems(c *gin.Context) {
 	var newItem dto.Items
-	db := Connect()
+	db := connectAs(c)
 
 	if err := c.ShouldBindBodyWithJSON(&newItem); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
@@ -79,6 +79,12 @@ func PostItems(c *gin.Context) {
 		if err := refuseIfCancelled(tx, newItem.OrderId); err != nil {
 			return err
 		}
+		// The same item already there takes the amount (see above); the
+		// history says so rather than "added".
+		prior, priorErr := findExactItem(tx, newItem.OrderId, newItem.ItemName, newItem.Size, newItem.Price)
+		if priorErr != nil && !errors.Is(priorErr, gorm.ErrRecordNotFound) {
+			return priorErr
+		}
 		if err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{
 				{Name: "order_id"}, {Name: "item_name"}, {Name: "size"}, {Name: "price"},
@@ -90,14 +96,23 @@ func PostItems(c *gin.Context) {
 		}).Omit("Orders").Create(&newItem).Error; err != nil {
 			return err
 		}
-		if err := syncOrderInvoices(tx, newItem.OrderId); err != nil {
-			return err
-		}
 		// Re-read the row: after a merge the struct still holds what was sent,
 		// not the total.
 		var err error
 		final, err = findExactItem(tx, newItem.OrderId, newItem.ItemName, newItem.Size, newItem.Price)
-		return err
+		if err != nil {
+			return err
+		}
+		ch := change{kind: "order", recordId: final.OrderId, orderId: strPtr(final.OrderId), subject: lineLabel(final.ItemName, final.Size)}
+		if priorErr == nil {
+			ch.action, ch.changes = "line_changed", changedFields(prior, final, "amount")
+		} else {
+			ch.action, ch.changes = "line_added", valuesOf(final, true, "amount", "price")
+		}
+		if err := record(tx, ch); err != nil {
+			return err
+		}
+		return syncOrderInvoices(tx, newItem.OrderId)
 	})
 	if err != nil {
 		// An order deleted meanwhile is a missing link (400), not a 500.
@@ -123,7 +138,7 @@ func findExactItem(db *gorm.DB, orderId, itemName string, size *string, price in
 
 func UpdateItems(c *gin.Context) {
 	id := c.Param("id")
-	db := Connect()
+	db := connectAs(c)
 
 	var existing dto.Items
 	if err := db.Where("id = ?", id).First(&existing).Error; err != nil {
@@ -248,6 +263,11 @@ func UpdateItems(c *gin.Context) {
 		if res.RowsAffected == 0 {
 			return errChangedElsewhere
 		}
+		// The item change goes in the history before the invoice sums
+		// that follow it.
+		if err := recordItemEdit(tx, cur); err != nil {
+			return err
+		}
 		if err := syncOrderInvoices(tx, cur.OrderId); err != nil {
 			return err
 		}
@@ -275,7 +295,7 @@ func UpdateItems(c *gin.Context) {
 
 func DeleteItems(c *gin.Context) {
 	id := c.Param("id")
-	db := Connect()
+	db := connectAs(c)
 
 	// The cancelled-order check, the delete and the invoices following the
 	// new total, together.
@@ -299,6 +319,10 @@ func DeleteItems(c *gin.Context) {
 		if !found {
 			return nil
 		}
+		if err := record(tx, change{kind: "order", recordId: existing.OrderId, orderId: strPtr(existing.OrderId), action: "line_removed",
+			subject: lineLabel(existing.ItemName, existing.Size), changes: valuesOf(existing, false, "amount", "price")}); err != nil {
+			return err
+		}
 		return syncOrderInvoices(tx, existing.OrderId)
 	})
 	if err != nil {
@@ -310,6 +334,26 @@ func DeleteItems(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+// recordItemEdit writes an item edit to its order's history; an item moved
+// to another order leaves the one and joins the other.
+func recordItemEdit(tx *gorm.DB, before dto.Items) error {
+	var after dto.Items
+	if err := tx.Where("id = ?", before.Id).First(&after).Error; err != nil {
+		return err
+	}
+	label := lineLabel(before.ItemName, before.Size)
+	if after.OrderId != before.OrderId {
+		if err := record(tx, change{kind: "order", recordId: before.OrderId, orderId: strPtr(before.OrderId), action: "line_removed",
+			subject: label, changes: valuesOf(before, false, "amount", "price")}); err != nil {
+			return err
+		}
+		return record(tx, change{kind: "order", recordId: after.OrderId, orderId: strPtr(after.OrderId), action: "line_added",
+			subject: lineLabel(after.ItemName, after.Size), changes: valuesOf(after, true, "amount", "price")})
+	}
+	return record(tx, change{kind: "order", recordId: after.OrderId, orderId: strPtr(after.OrderId), action: "line_changed",
+		subject: label, changes: changedFields(before, after, "item_name", "size", "amount", "price")})
 }
 
 // itemRefused answers 409 when an item's order is cancelled (a cancelled

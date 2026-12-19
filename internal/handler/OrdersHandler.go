@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/DarrenMannuela/KMA/dto"
@@ -37,7 +38,7 @@ func GetOrderByID(c *gin.Context) {
 
 func PostOrders(c *gin.Context) {
 	var newOrder dto.Orders
-	db := Connect()
+	db := connectAs(c)
 
 	if err := c.ShouldBindBodyWithJSON(&newOrder); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
@@ -55,11 +56,16 @@ func PostOrders(c *gin.Context) {
 		return
 	}
 
-	results := db.Create(&newOrder)
-	if results.Error != nil {
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&newOrder).Error; err != nil {
+			return err
+		}
+		return record(tx, change{kind: "order", recordId: newOrder.Id, orderId: strPtr(newOrder.Id), action: "created"})
+	})
+	if err != nil {
 		// Two requests can both pass the precheck; the primary key then lets
 		// only one in.
-		createError(c, results.Error, "An order with this ID already exists")
+		createError(c, err, "An order with this ID already exists")
 		return
 	}
 	c.JSON(201, newOrder)
@@ -68,7 +74,7 @@ func PostOrders(c *gin.Context) {
 func UpdateOrders(c *gin.Context) {
 	id := getID(c)
 	var existing dto.Orders
-	db := Connect()
+	db := connectAs(c)
 
 	// Find existing record first
 	if err := db.Where("id = ?", id).First(&existing).Error; err != nil {
@@ -144,6 +150,15 @@ func UpdateOrders(c *gin.Context) {
 	// CASCADE. Cost lines point at an order without a foreign key, so a rename
 	// carries them along here, in the same transaction.
 	err := db.Transaction(func(tx *gorm.DB) error {
+		// The order as it is now, for the history (read under the write
+		// lock, so it's what this save changes).
+		var before dto.Orders
+		if err := tx.Where("id = ?", existing.Id).First(&before).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errChangedElsewhere
+			}
+			return err
+		}
 		res := tx.Model(&dto.Orders{}).Where("id = ?", existing.Id).Updates(updates)
 		if res.Error != nil {
 			return res.Error
@@ -158,6 +173,9 @@ func UpdateOrders(c *gin.Context) {
 				return err
 			}
 		}
+		if err := recordOrderEdit(tx, before, newId, updates); err != nil {
+			return err
+		}
 		if !cancelSent {
 			return nil
 		}
@@ -168,7 +186,27 @@ func UpdateOrders(c *gin.Context) {
 		if body.CancelledAt == nil {
 			from, to = "cancelled", "unpaid"
 		}
-		return tx.Model(&dto.Invoice{}).Where("order_id = ? AND status = ?", newId, from).Update("status", to).Error
+		var following []dto.Invoice
+		if err := tx.Select("id", "order_id", "status").Where("order_id = ? AND status = ?", newId, from).Find(&following).Error; err != nil {
+			return err
+		}
+		if len(following) == 0 {
+			return nil
+		}
+		if err := tx.Model(&dto.Invoice{}).Where("order_id = ? AND status = ?", newId, from).Update("status", to).Error; err != nil {
+			return err
+		}
+		// Each invoice's history says it went with its order.
+		action := "cancelled"
+		if body.CancelledAt == nil {
+			action = "reactivated"
+		}
+		for _, inv := range following {
+			if err := record(tx, change{kind: "invoice", recordId: inv.Id, orderId: strPtr(newId), action: action}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -188,6 +226,52 @@ func UpdateOrders(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, updated)
+}
+
+// recordOrderEdit writes an order edit to its history: a new number, a
+// cancellation or reactivation, and the other fields that changed, each
+// its own entry.
+func recordOrderEdit(tx *gorm.DB, before dto.Orders, newId string, updates map[string]interface{}) error {
+	var after dto.Orders
+	if err := tx.Where("id = ?", newId).First(&after).Error; err != nil {
+		return err
+	}
+	if newId != before.Id {
+		if err := moveHistory(tx, "order", before.Id, newId); err != nil {
+			return err
+		}
+		if err := record(tx, renamed("order", before.Id, newId, strPtr(newId))); err != nil {
+			return err
+		}
+	}
+	switch {
+	case before.CancelledAt == nil && after.CancelledAt != nil:
+		ch := change{kind: "order", recordId: newId, orderId: strPtr(newId), action: "cancelled"}
+		if after.CancelReason != nil && *after.CancelReason != "" {
+			ch.changes = changedFields(dto.Orders{}, after, "cancel_reason")
+		}
+		if err := record(tx, ch); err != nil {
+			return err
+		}
+	case before.CancelledAt != nil && after.CancelledAt == nil:
+		if err := record(tx, change{kind: "order", recordId: newId, orderId: strPtr(newId), action: "reactivated"}); err != nil {
+			return err
+		}
+	}
+	// A new reason on an order that stays cancelled is an ordinary edit;
+	// otherwise the reason belongs to the cancellation above.
+	stillCancelled := before.CancelledAt != nil && after.CancelledAt != nil
+	cols := []string{}
+	for col := range updates {
+		switch {
+		case col == "id" || col == "cancelled_at":
+		case col == "cancel_reason" && !stillCancelled:
+		default:
+			cols = append(cols, col)
+		}
+	}
+	return record(tx, change{kind: "order", recordId: newId, orderId: strPtr(newId), action: "updated",
+		changes: namedClients(tx, changedFields(before, after, cols...))})
 }
 
 // DeleteOrders removes an order with its items, invoices and deliveries; its

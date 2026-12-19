@@ -137,6 +137,18 @@ func syncOrderInvoices(tx *gorm.DB, orderId string) error {
 		}).Error; err != nil {
 			return err
 		}
+		// The invoice's history shows its sums following the items (the
+		// change to the items is in the order's).
+		after := inv
+		after.Total, after.DownPayment = total, &dp
+		cols := []string{"total"}
+		if oldDp != dp {
+			cols = append(cols, "down_payment")
+		}
+		if err := record(tx, change{kind: "invoice", recordId: inv.Id, orderId: strPtr(inv.OrderId), action: "recalculated",
+			changes: changedFields(inv, after, cols...)}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -236,6 +248,11 @@ func reconcileInvoicePayments(tx *gorm.DB, invoiceIds map[string]bool) error {
 				if err := tx.Model(&dto.Invoice{}).Where("id = ?", id).Updates(map[string]interface{}{"status": "unpaid", "paid_date": nil}).Error; err != nil {
 					return err
 				}
+				after := inv
+				after.Status, after.PaidDate = "unpaid", nil
+				if err := recordPayment(tx, inv, after); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -249,8 +266,20 @@ func reconcileInvoicePayments(tx *gorm.DB, invoiceIds map[string]bool) error {
 		if err := tx.Model(&dto.Invoice{}).Where("id = ?", id).Updates(map[string]interface{}{"status": "paid", "paid_date": paid}).Error; err != nil {
 			return err
 		}
+		after := inv
+		after.Status, after.PaidDate = "paid", paid
+		if err := recordPayment(tx, inv, after); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// recordPayment writes an invoice paid (or unpaid again) through a Bukti
+// Kas line to the invoice's history.
+func recordPayment(tx *gorm.DB, before, after dto.Invoice) error {
+	return record(tx, change{kind: "invoice", recordId: before.Id, orderId: strPtr(before.OrderId), action: "updated",
+		changes: changedFields(before, after, "status", "paid_date")})
 }
 
 // linkedInvoices lists the invoices paid by the given lines.

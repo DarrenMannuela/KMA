@@ -37,7 +37,7 @@ func GetBuktiKasHeaderByID(c *gin.Context) {
 func PostBuktiKasHeader(c *gin.Context) {
 	var header dto.BuktiKasHeader
 
-	db := Connect()
+	db := connectAs(c)
 	if err := c.ShouldBindBodyWithJSON(&header); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
@@ -66,7 +66,7 @@ func PostBuktiKasHeader(c *gin.Context) {
 
 func UpdateBuktiKasHeader(c *gin.Context) {
 	id := getID(c)
-	db := Connect()
+	db := connectAs(c)
 
 	var existing dto.BuktiKasHeader
 	if err := db.First(&existing, "id = ?", id).Error; err != nil {
@@ -129,7 +129,7 @@ func UpdateBuktiKasHeader(c *gin.Context) {
 
 func DeleteBuktiKasHeader(c *gin.Context) {
 	id := getID(c)
-	db := Connect()
+	db := connectAs(c)
 
 	// Its lines go with it (ON DELETE CASCADE): what they paid is unpaid again.
 	var result *gorm.DB

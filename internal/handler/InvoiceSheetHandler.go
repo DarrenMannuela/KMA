@@ -57,7 +57,7 @@ func PutInvoiceSheet(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invoice_id query param is required"})
 		return
 	}
-	db := Connect()
+	db := connectAs(c)
 	var body struct {
 		Settings json.RawMessage `json:"settings"`
 		Base     json.RawMessage `json:"base"`
@@ -121,6 +121,15 @@ func PutInvoiceSheet(c *gin.Context) {
 				}
 				return errConflict
 			}
+		}
+		// One entry per stretch of formatting (record folds a person's
+		// saves a moment apart together).
+		var orderId string
+		if err := tx.Model(&dto.Invoice{}).Where("id = ?", id).Pluck("order_id", &orderId).Error; err != nil {
+			return err
+		}
+		if err := record(tx, change{kind: "invoice", recordId: id, orderId: strPtr(orderId), action: "formatted"}); err != nil {
+			return err
 		}
 		// Nothing set (every part empty, e.g. after Clear all formatting):
 		// the invoice is back to the defaults, so its row goes rather than
