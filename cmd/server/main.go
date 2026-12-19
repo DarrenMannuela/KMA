@@ -138,6 +138,8 @@ func main() {
 		// An invoice's sheet layout and formatting (widths, folds, bold, fills…), shared by everyone.
 		v1.GET("/invoice-sheet", handler.GetInvoiceSheet)
 		v1.PUT("/invoice-sheet", handler.PutInvoiceSheet)
+		// Who has which invoice, delivery or order open (in memory; see PresenceHandler.go).
+		v1.POST("/presence", handler.PostPresence)
 		// Print layouts: one per document (invoice, kwitansi, sj, do), shared by everyone.
 		v1.GET("/print-layout", handler.GetPrintLayouts)
 		v1.PUT("/print-layout/:type", handler.PutPrintLayout)

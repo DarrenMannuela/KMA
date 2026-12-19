@@ -293,6 +293,15 @@ write. `internal/handler/concurrency_test.go` covers these.
   is shown now; make your change again." and the current `settings` and
   `updated_at`, which the frontend shows. Without `base` it saves as
   before.
+- **Who has what open.** `POST /api/v1/presence` with
+  `{"tab": "<the tab's random id>", "kind": "invoice"|"delivery"|"order", "id": "…", "editing": true|false}`
+  says where one browser tab is (no `kind`: on no record, or leaving) and
+  answers `{"others": [{user_id, name, kind, id, editing, since}]}`:
+  everyone else's open records, the caller's own tabs left out, one entry
+  per person and record. Tabs report every 15 seconds; an entry not
+  reported for 45 seconds is dropped. Kept in memory only
+  (`PresenceHandler.go`), at most 20 tabs per person. The name is the
+  account's name from the auth service, or the email's first part.
 - **Undo keeps payments.** Restoring an order or invoice from the bin relinks
   the Bukti Kas lines that paid its invoices (only lines not since linked to
   something else), so the invoice comes back paid. A record already put
@@ -311,9 +320,25 @@ here — not left to nginx or the frontend to enforce.
 
 A "valid" answer is reused for 15 seconds (keyed by a SHA-256 of the
 cookie, at most 1,000 entries), which removes the auth round trip from
-most of a page load's API calls. The trade-off, agreed with the owner: a
-logout, deactivation or single-device sign-out reaches this API up to 15
-seconds late. Refusals and auth-service errors are never reused.
+most of a page load's API calls. Only reads use it: a write (`POST`,
+`PUT`, `PATCH`, `DELETE`) always asks the auth service, so a signed-out,
+deactivated or taken-over session can't change anything in those 15
+seconds. The trade-off left, agreed with the owner: such a session can
+still read for up to 15 seconds. Refusals and auth-service errors are
+never reused.
+
+When the remembered answer has run out, the dozen reads of one page load
+arrive together; those with the same cookie wait for one check and share
+its answer instead of each asking (a load test with 200 people had the
+auth service's limit refuse about 3% of reads before this). Writes never
+share. The account's name comes along with its id, email and role
+(`user_name` on the request), for the presence list.
+
+A write whose browser marks it as coming from another site
+(`Sec-Fetch-Site: cross-site` or `same-site`) is refused with `403` "this
+request came from another site and was refused", on top of the session
+cookie's `SameSite=Lax`. Requests without the header (curl, scripts, older
+browsers) are unaffected.
 
 ## Running locally
 

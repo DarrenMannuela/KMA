@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -184,5 +185,121 @@ func TestSessionCacheIsCapped(t *testing.T) {
 	sessionCache.Unlock()
 	if n > sessionCacheMax {
 		t.Errorf("cache holds %d entries, cap is %d", n, sessionCacheMax)
+	}
+}
+
+func callWrite(t *testing.T, fetchSite string) int {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/v1/order", RequireAuth(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/order", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "token"})
+	if fetchSite != "" {
+		req.Header.Set("Sec-Fetch-Site", fetchSite)
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w.Code
+}
+
+// Changes are refused when the browser says another site sent them;
+// the app's own pages (same-origin) and non-browser callers get through.
+func TestWritesFromAnotherSiteAreRefused(t *testing.T) {
+	fakeAuth(t, true, 200)
+	for site, want := range map[string]int{
+		"cross-site":  http.StatusForbidden,
+		"same-site":   http.StatusForbidden,
+		"same-origin": http.StatusOK,
+		"none":        http.StatusOK,
+		"":            http.StatusOK,
+	} {
+		if got := callWrite(t, site); got != want {
+			t.Errorf("Sec-Fetch-Site %q: status %d, want %d", site, got, want)
+		}
+	}
+}
+
+// Writes never use the cached answer: each one asks the auth service.
+func TestWritesAlwaysAskTheAuthService(t *testing.T) {
+	calls := fakeAuth(t, true, 200)
+	callAPIWith(t, "token")
+	callWrite(t, "same-origin")
+	callWrite(t, "same-origin")
+	if got := calls.Load(); got != 3 {
+		t.Errorf("asked %d times, want 3 (one read, two writes)", got)
+	}
+}
+
+// A page load's dozen reads arriving together, after the remembered answer
+// ran out, ask the auth service once between them; writes still ask each.
+func TestReadsAtTheSameMomentShareOneCheck(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(100 * time.Millisecond) // slow enough that every read arrives meanwhile
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"valid":true,"user":{"id":7,"name":"Budi","role":"staff","active":true}}`))
+	}))
+	t.Cleanup(srv.Close)
+	sessionCache.Lock()
+	sessionCache.m = map[[32]byte]cachedSession{}
+	sessionCache.Unlock()
+	oldURL, oldKey := authServiceURL, authInternalKey
+	authServiceURL, authInternalKey = srv.URL, "test-key"
+	t.Cleanup(func() { authServiceURL, authInternalKey = oldURL, oldKey })
+
+	var wg sync.WaitGroup
+	codes := make([]int, 12)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); codes[i] = callAPIWith(t, "page-load") }(i)
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("read %d: status %d", i, code)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("12 reads at once asked the auth service %d times, want 1", got)
+	}
+
+	calls.Store(0)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); callWrite(t, "same-origin") }()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 3 {
+		t.Errorf("3 writes at once asked %d times, want 3", got)
+	}
+}
+
+// The user's name from the auth service reaches the handlers.
+func TestTheUsersNameIsPassedOn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"valid":true,"user":{"id":7,"name":"Budi","role":"staff","active":true}}`))
+	}))
+	t.Cleanup(srv.Close)
+	sessionCache.Lock()
+	sessionCache.m = map[[32]byte]cachedSession{}
+	sessionCache.Unlock()
+	oldURL, oldKey := authServiceURL, authInternalKey
+	authServiceURL, authInternalKey = srv.URL, "test-key"
+	t.Cleanup(func() { authServiceURL, authInternalKey = oldURL, oldKey })
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	var names []string
+	r.GET("/x", RequireAuth(), func(c *gin.Context) { names = append(names, c.GetString("user_name")) })
+	for i := 0; i < 2; i++ { // the second comes from the remembered answer
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "named"})
+		r.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	if len(names) != 2 || names[0] != "Budi" || names[1] != "Budi" {
+		t.Errorf("names seen: %q, want Budi twice", names)
 	}
 }
