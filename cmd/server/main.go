@@ -12,6 +12,7 @@ import (
 
 	"github.com/DarrenMannuela/KMA/internal/database"
 	"github.com/DarrenMannuela/KMA/internal/handler"
+	"github.com/DarrenMannuela/KMA/internal/live"
 	mw "github.com/DarrenMannuela/KMA/internal/middleware"
 	"github.com/gin-gonic/gin"
 	swaggerFiles "github.com/swaggo/files"
@@ -93,6 +94,10 @@ func main() {
 	// tagged: a list that hasn't changed since the browser last had it is
 	// answered 304 with no body (see middleware/etag.go).
 	v1.Use(mw.ETag())
+	// After every saved change, every open tab hears "something changed" and
+	// fetches what it shows again (see internal/live). Presence reports are
+	// about where people are, not changes; they announce themselves.
+	v1.Use(live.AnnounceChanges("/api/v1/presence"))
 	{
 		// Order Entry
 		v1.GET("/order", handler.GetOrders)
@@ -146,6 +151,9 @@ func main() {
 		v1.POST("/presence", handler.PostPresence)
 		// Who changed what on an order, invoice or delivery (see HistoryHandler.go).
 		v1.GET("/history", handler.GetHistory)
+		// The live-updates stream (internal/live) is registered below the
+		// group: it needs the session check but not ETag, which holds a GET's
+		// answer until it's finished, and this one never is.
 		// Print layouts: one per document (invoice, kwitansi, sj, do), shared by everyone.
 		v1.GET("/print-layout", handler.GetPrintLayouts)
 		v1.PUT("/print-layout/:type", handler.PutPrintLayout)
@@ -279,6 +287,11 @@ func main() {
 		v1.DELETE("/client-item-price/:id", handler.DeleteClientItemPrice)
 	}
 
+	// Live updates: each open tab listens here to hear about others' changes
+	// at once (internal/live). Signed-in only, like the group above, but
+	// without its ETag, which would hold this never-ending answer back.
+	r.GET("/api/v1/events", mw.RequireAuth(), live.Stream)
+
 	// An http.Server so a stop is graceful: on SIGTERM (every Docker stop and
 	// update) it stops taking requests, lets those in flight finish (up to 20s;
 	// compose allows 30s), then closes the database (after a last PRAGMA
@@ -290,6 +303,9 @@ func main() {
 		Handler:           r,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// Live-update streams never end by themselves: end them as the stop
+	// begins, so Shutdown isn't left waiting 20 seconds for them.
+	srv.RegisterOnShutdown(live.Close)
 	stop, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go func() {

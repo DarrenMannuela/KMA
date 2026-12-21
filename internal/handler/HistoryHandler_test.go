@@ -145,10 +145,10 @@ func TestHistoryRecordsWhoChangedWhat(t *testing.T) {
 
 	wantSummary(t, summary(historyOf(t, r, "order", "901/KMA/95")),
 		`Andi created`,
-		`Andi line_added Kaos L amount:null>50 price:null>20000`,
-		`Andi line_changed Kaos L amount:50>55`,
+		`Andi line_added Kaos (L) amount:null>50 price:null>20000`,
+		`Andi line_changed Kaos (L) amount:50>55`,
 		`Andi created`,
-		`Budi line_changed Kaos L amount:55>60`,
+		`Budi line_changed Kaos (L) amount:55>60`,
 		`Andi updated company:"Satu">"Satu Jaya" client:null>"PT Satu"`,
 		`Andi updated status:"unpaid">"paid"`,
 		`Andi renamed id:"900/KMA/95">"901/KMA/95"`,

@@ -293,13 +293,20 @@ write. `internal/handler/concurrency_test.go` covers these.
   is shown now; make your change again." and the current `settings` and
   `updated_at`, which the frontend shows. Without `base` it saves as
   before.
+- **Others' changes at once.** `GET /api/v1/events` is a live stream that
+  tells every open tab the moment anything is saved, so it can fetch again;
+  see "Others' changes reach every open tab at once" below.
 - **Who has what open.** `POST /api/v1/presence` with
   `{"tab": "<the tab's random id>", "kind": "invoice"|"delivery"|"order", "id": "…", "editing": true|false}`
   says where one browser tab is (no `kind`: on no record, or leaving) and
   answers `{"others": [{user_id, name, kind, id, editing, since}]}`:
   everyone else's open records, the caller's own tabs left out, one entry
   per person and record. Tabs report every 15 seconds; an entry not
-  reported for 45 seconds is dropped. Kept in memory only
+  reported for 45 seconds is dropped. A report that changes what the others
+  see (a record opened or left, editing started or stopped) is announced to
+  every open tab at once (`event: presence`, see "Others' changes reach
+  every open tab at once"), so they ask again; a check-in that changes
+  nothing stays quiet. Kept in memory only
   (`PresenceHandler.go`), at most 20 tabs per person. The name is the
   account's name from the auth service, or the email's first part.
 - **Who changed what.** Every change to an order (and its items), an invoice
@@ -345,12 +352,59 @@ answer and asks again with `If-None-Match`; if the answer would be the
 same, it gets `304 Not Modified` with no body and uses its copy
 (`internal/middleware/etag.go`, after the session check, so only a
 signed-in person's answers are tagged). The pages re-ask for whole lists
-(orders, items, invoices…) whenever something may have changed, and every
-15 seconds while someone else is editing the same record, so most asks
-find nothing new. The answer is still built in full to hash it: this
+(orders, items, invoices…) whenever something may have changed, and after
+every change anyone saves (see the next section), so most asks find
+nothing new. The answer is still built in full to hash it: this
 saves the network and the phone, not the server. nginx marks the tag weak
 (`W/"…"`) when it compresses an answer; the comparison ignores that.
 Errors, empty answers and writes are left alone.
+
+### Others' changes reach every open tab at once
+
+`GET /api/v1/events` is a Server-Sent Events stream; each KMA tab in front
+keeps one open (`internal/live`). After every successful write under
+`/api/v1` (a POST, PATCH, PUT or DELETE answered below 400, except
+`/presence`), every stream gets
+
+```
+event: change
+data: {"tab":"tab-…","user":7,"tabs":12}
+```
+
+the tab that saved it (from the request's `X-Tab` header, so that tab can
+skip its own), who, and how many streams are open. It says only that
+something changed, never what, so it carries nothing a person couldn't
+fetch anyway. `event: presence` is the same for someone opening or leaving
+a record or starting or stopping editing (`PresenceHandler.go`). The tabs
+then ask again for what they show (mostly answered 304, above), at most
+once every 2 seconds, or 40 ms per open tab if that's longer, so all
+together they ask about 400 times a second at most however many people
+are on. Measured on a private copy: a change is on the other person's
+screen in about 0.2 seconds (it was up to a minute); 60 tabs with three
+saves a second made about 430 requests a second, 95% answered within 0.01
+seconds, at 9% of one core.
+
+- The stream needs a session like everything else, but is registered
+  outside the group's ETag middleware, which would hold back an answer
+  that never finishes.
+- It sends `X-Accel-Buffering: no`, so nginx passes each message on at
+  once, and a `: ping` comment every 25 seconds, so a quiet stream outlives
+  nginx's 60-second `proxy_read_timeout`. Both were checked through the
+  frontend image's own nginx: messages arrive within milliseconds, and a
+  quiet stream stays open.
+- A stream ends after 5 minutes and the browser opens a new one, which
+  checks the session again: someone signed out or deactivated stops
+  hearing within 5 minutes (and never heard anything but "something
+  changed").
+- At most 10 streams per person (429 beyond: one per visible tab; a tab in
+  the background closes its own after 30 seconds) and 300 in all (503).
+- Publishing never waits: a slow tab keeps up to 16 messages, and newer
+  ones are dropped, since it already knows something changed.
+- When the server stops (every deploy), `RegisterOnShutdown` ends all the
+  streams at once, so stopping still takes a fraction of a second rather
+  than waiting the full 20 seconds for them. The browsers reconnect within
+  seconds and fetch everything again.
+- Nothing is stored; a restart drops the streams and nothing else.
 
 ## Auth
 

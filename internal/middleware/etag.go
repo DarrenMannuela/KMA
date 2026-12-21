@@ -15,8 +15,8 @@ import (
 // private, no-cache": the browser keeps the answer, and next time asks
 // with If-None-Match; when nothing changed it gets 304 and no body, and
 // uses its copy. The pages ask for whole lists (orders, invoices, items…)
-// whenever something may have changed, and every 15 seconds while someone
-// else is editing the same record, so most of those asks find nothing new.
+// whenever something may have changed, and after every change anyone saves
+// (see internal/live), so most of those asks find nothing new.
 //
 // The answer is still built in full, to hash it: this saves the network
 // and the phone, not the server. A body is only the same when it's byte

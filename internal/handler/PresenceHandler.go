@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DarrenMannuela/KMA/internal/live"
 	"github.com/gin-gonic/gin"
 )
 
@@ -51,6 +52,14 @@ var presence = struct {
 // presenceNow is time.Now, replaceable in tests.
 var presenceNow = time.Now
 
+// presenceMoved tells the other tabs at once when someone opens or leaves
+// a record or starts or stops editing it, so "Budi is editing this" shows
+// within a second; a report that changes nothing stays quiet (see
+// internal/live). Replaceable in tests.
+var presenceMoved = func(uid uint, tab string) {
+	live.Publish(live.Event{What: "presence", Tab: tab, User: uid})
+}
+
 type presenceReport struct {
 	Tab     string `json:"tab"`
 	Kind    string `json:"kind"`
@@ -83,10 +92,17 @@ func PostPresence(c *gin.Context) {
 	if name == "" {
 		name, _, _ = strings.Cut(c.GetString("user_email"), "@")
 	}
-	c.JSON(http.StatusOK, gin.H{"others": reportPresence(uid, name, r)})
+	others, moved := reportPresence(uid, name, r)
+	if moved {
+		presenceMoved(uid, r.Tab)
+	}
+	c.JSON(http.StatusOK, gin.H{"others": others})
 }
 
-func reportPresence(uid uint, name string, r presenceReport) []presenceEntry {
+// reportPresence records the report and answers everyone else's places,
+// and whether the others' view of this person changed (a record opened or
+// left, editing started or stopped).
+func reportPresence(uid uint, name string, r presenceReport) ([]presenceEntry, bool) {
 	now := presenceNow()
 	presence.Lock()
 	defer presence.Unlock()
@@ -108,8 +124,12 @@ func reportPresence(uid uint, name string, r presenceReport) []presenceEntry {
 	}
 
 	key := presenceKey{uid, r.Tab}
+	moved := false
 	if r.Kind == "" {
-		delete(presence.m, key)
+		if _, was := presence.m[key]; was {
+			delete(presence.m, key)
+			moved = true
+		}
 	} else {
 		e := presence.m[key]
 		// One person can't fill the list with made-up tabs: a new one
@@ -120,6 +140,10 @@ func reportPresence(uid uint, name string, r presenceReport) []presenceEntry {
 		if e == nil || e.Kind != r.Kind || e.ID != r.ID {
 			e = &presenceEntry{UserID: uid, Kind: r.Kind, ID: r.ID, Since: now}
 			presence.m[key] = e
+			moved = true
+		}
+		if e.Editing != r.Editing || e.Name != name {
+			moved = true
 		}
 		e.Name, e.Editing, e.seen = name, r.Editing, now
 	}
@@ -160,5 +184,5 @@ func reportPresence(uid uint, name string, r presenceReport) []presenceEntry {
 		}
 		return a.Since.Before(b.Since)
 	})
-	return others
+	return others, moved
 }

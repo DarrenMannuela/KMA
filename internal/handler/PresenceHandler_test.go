@@ -145,3 +145,40 @@ func TestPresenceNameFallsBackToEmail(t *testing.T) {
 		t.Fatalf("got %+v, want the name someone", others)
 	}
 }
+
+// The other tabs hear at once when someone opens or leaves a record or
+// starts or stops editing it; a report that changes nothing stays quiet.
+func TestPresenceAnnouncesOnlyMoves(t *testing.T) {
+	now := resetPresence(t)
+	var heard []string
+	real := presenceMoved
+	presenceMoved = func(uid uint, tab string) { heard = append(heard, tab) }
+	t.Cleanup(func() { presenceMoved = real })
+
+	steps := []struct {
+		body map[string]any
+		want bool
+		what string
+	}{
+		{map[string]any{"tab": "tab-budi-1", "kind": "order", "id": "001/KMA/26"}, true, "opens an order"},
+		{map[string]any{"tab": "tab-budi-1", "kind": "order", "id": "001/KMA/26"}, false, "the 15-second check-in"},
+		{map[string]any{"tab": "tab-budi-1", "kind": "order", "id": "001/KMA/26", "editing": true}, true, "starts editing"},
+		{map[string]any{"tab": "tab-budi-1", "kind": "order", "id": "001/KMA/26", "editing": true}, false, "still editing"},
+		{map[string]any{"tab": "tab-budi-1", "kind": "order", "id": "002/KMA/26"}, true, "moves to another order"},
+		{map[string]any{"tab": "tab-budi-1"}, true, "goes to a list"},
+		{map[string]any{"tab": "tab-budi-1"}, false, "stays on the list"},
+	}
+	for _, s := range steps {
+		*now = now.Add(15 * time.Second)
+		before := len(heard)
+		if code, _ := postPresence(t, 1, "Budi", s.body); code != http.StatusOK {
+			t.Fatalf("%s: %d", s.what, code)
+		}
+		if got := len(heard) > before; got != s.want {
+			t.Fatalf("%s: announced %v, want %v", s.what, got, s.want)
+		}
+		if s.want && heard[len(heard)-1] != "tab-budi-1" {
+			t.Fatalf("%s: announced for %q", s.what, heard[len(heard)-1])
+		}
+	}
+}

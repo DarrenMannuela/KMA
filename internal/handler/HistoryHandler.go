@@ -287,10 +287,11 @@ func renamed(kind, from, to string, orderId *string) change {
 	return change{kind: kind, recordId: to, orderId: orderId, action: "renamed", changes: []fieldChange{{Field: "id", From: f, To: t}}}
 }
 
-// lineLabel names an item or delivery line: "Kaos Polo L".
+// lineLabel names an item or delivery line: "Kaos Polo (L)", or just the
+// name when it has no size.
 func lineLabel(name string, size *string) string {
 	if size != nil && strings.TrimSpace(*size) != "" {
-		return strings.TrimSpace(name + " " + strings.TrimSpace(*size))
+		return strings.TrimSpace(name) + " (" + strings.TrimSpace(*size) + ")"
 	}
 	return strings.TrimSpace(name)
 }
