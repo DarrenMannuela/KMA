@@ -80,9 +80,10 @@ func refuseSecondInvoice(tx *gorm.DB, orderId, typ, exceptId string) error {
 }
 
 // syncOrderInvoices brings an order's invoices in line with its items: the
-// total is the items' sum; an unpaid DP keeps its percentage, a paid DP its
-// amount (never more than the total); a Pelunasan takes the DP's amount;
-// the rest and what's owed follow. The same sums the invoice page uses.
+// total is the items' sum; an unpaid DP keeps its percentage, a paid DP the
+// amount it collected; a Pelunasan counts the DP's amount up to the total;
+// the rest and what's owed follow, never below 0. The same sums the invoice
+// page uses (utils/invoiceAmount.ts).
 func syncOrderInvoices(tx *gorm.DB, orderId string) error {
 	if orderId == "" {
 		return nil
@@ -102,28 +103,46 @@ func syncOrderInvoices(tx *gorm.DB, orderId string) error {
 			break
 		}
 	}
-	var dpAmount int64
+	// dpAsked: what the DP invoice asks for (once paid, what it collected).
+	// dpCounted: what a Pelunasan takes off the total for it.
+	var dpAsked, dpCounted int64
 	if dpInv != nil && dpInv.DownPayment != nil && *dpInv.DownPayment != 0 {
 		dp := *dpInv.DownPayment
-		if dpInv.Status == "paid" || dpInv.Total == 0 {
-			dpAmount = min(dp, total)
-		} else {
-			dpAmount = int64(math.Round(float64(total) * float64(dp) / float64(dpInv.Total)))
+		switch {
+		case dpInv.Status == "paid":
+			// Money received stays as received, whatever the items do. It
+			// used to be capped at the total and saved so: removing an
+			// order's only item (to retype it, say) set a paid DP to 0 for
+			// good, which made it a paid full invoice, and the Pelunasan
+			// then asked for the whole amount again.
+			dpAsked = dp
+		case total == 0:
+			// No items for now: nothing to take a percentage of, so the DP
+			// keeps its amount until there are.
+			dpAsked = dp
+		case dpInv.Total == 0:
+			dpAsked = min(dp, total)
+		default:
+			dpAsked = int64(math.Round(float64(total) * float64(dp) / float64(dpInv.Total)))
 		}
+		dpCounted = min(dpAsked, total)
 	}
 	for _, inv := range own {
 		dp := int64(0)
 		if inv.DownPayment != nil {
 			dp = *inv.DownPayment
 		}
-		if inv.Type == "dp" || dpInv != nil {
-			dp = dpAmount
+		if inv.Type == "dp" {
+			dp = dpAsked
+		} else if dpInv != nil {
+			dp = dpCounted
 		}
 		discount := int64(0)
 		if inv.Discount != nil {
 			discount = *inv.Discount
 		}
-		remaining := total - dp
+		// Never below 0: a paid DP can be more than items that shrank after it.
+		remaining := max(0, total-dp)
 		ar := max(0, remaining-discount)
 		oldDp := int64(0)
 		if inv.DownPayment != nil {

@@ -96,8 +96,9 @@ func main() {
 	v1.Use(mw.ETag())
 	// After every saved change, every open tab hears "something changed" and
 	// fetches what it shows again (see internal/live). Presence reports are
-	// about where people are, not changes; they announce themselves.
-	v1.Use(live.AnnounceChanges("/api/v1/presence"))
+	// about where people are, not changes; they announce themselves. Crash
+	// reports change nothing anyone sees.
+	v1.Use(live.AnnounceChanges("/api/v1/presence", "/api/v1/client-error"))
 	{
 		// Order Entry
 		v1.GET("/order", handler.GetOrders)
@@ -149,6 +150,8 @@ func main() {
 		v1.PUT("/invoice-sheet", handler.PutInvoiceSheet)
 		// Who has which invoice, delivery or order open (in memory; see PresenceHandler.go).
 		v1.POST("/presence", handler.PostPresence)
+		// A crash in someone's browser, written to this server's log (see ClientErrorHandler.go).
+		v1.POST("/client-error", handler.PostClientError)
 		// Who changed what on an order, invoice or delivery (see HistoryHandler.go).
 		v1.GET("/history", handler.GetHistory)
 		// The live-updates stream (internal/live) is registered below the

@@ -159,6 +159,18 @@ so a partial update never zeroes out the rest of the row.
   in the same transaction as the item change, so a failure part way never
   leaves an invoice total that disagrees with its items. Items of a cancelled order can't be changed, and a
   delivery can't be made for one (`409`).
+- The money rules for that (`syncOrderInvoices`, tested one by one in
+  `internal/handler/money_rules_test.go`): the total is the items' sum; an
+  unpaid DP keeps its percentage, rounded to the rupiah; a **paid DP keeps
+  the amount it collected**, whatever the items do; a Pelunasan takes the
+  DP's amount off, but never more than the total; what's left and what's
+  owed never go below 0, and a discount bigger than what's left is kept as
+  typed while nothing is owed. A full invoice (a DP invoice at 0%) follows
+  the items, minus its discount. Until 23 Dec 2026 a paid DP was capped at
+  the total and saved so: removing an order's only item (to retype it, say)
+  set the paid DP to 0 for good, which made it a paid full invoice, and the
+  Pelunasan then asked for the whole amount again. No live invoice had been
+  hit by it.
 - A Bukti Kas line can carry `invoice_id`: that invoice is then `paid`, with
   `paid_date` the Bukti Kas date (the earliest, if several lines pay it).
   Only an unpaid invoice of the line's order can be linked (the line takes
@@ -493,6 +505,20 @@ stop` stays stopped until it's started again.
   database properly. It used to be killed mid-request (exit code 2).
 - **Logs rotate**: 5 files of 10 MB per container, so they never fill
   the disk. `docker logs kma_backend` shows the backend's.
+- **Crashes in someone's browser land here too.** When the app breaks
+  in a browser (a page that fails to draw, an error nothing caught), the
+  browser posts it to `POST /api/v1/client-error`, and the backend writes
+  one line: who, which page, the error, the first lines of where in the
+  code, and the browser. Nothing is stored; the log is the record.
+  ```bash
+  docker logs kma_backend 2>&1 | grep "browser error"
+  ```
+  Everything in a report comes from the browser, so it's bounded (16 KB
+  of JSON; message, stack and page cut short), control characters become
+  spaces (no forged log lines), it needs a signed-in session, and each
+  person gets 20 reports per 10 minutes; past that it answers 429 and
+  later logs how many were dropped. It doesn't count as a change, so
+  open tabs aren't told to fetch again (`internal/handler/ClientErrorHandler.go`).
 - **The auth service restarting doesn't log anyone out.** The backend
   asks the auth service about every request; when that service is busy
   (rate limiting a burst of requests) or restarting, it retries once and
@@ -529,16 +555,31 @@ docker compose up -d --force-recreate backup
 ```
 
 **A second copy.** The backups sit on the same disk as the database, so
-a failed disk takes both. Set `BACKUP_COPY_DIR` in `.env` to an external
-drive or a synced folder (iCloud Drive, Google Drive) and every backup
-is copied there too, with the same number kept:
+a failed disk (or a lost or stolen Mac) takes both. Set `BACKUP_COPY_DIR`
+in `.env` to an external drive or a synced folder (iCloud Drive, Google
+Drive) and every backup is copied there too. The copy keeps the newest
+30 database backups (`BACKUP_COPY_KEEP`; they're about 45 KB each, so a
+month of daily ones reaches back past a mistake nobody noticed for a
+while) and the same 8 photo backups as `./backups/`.
+
+On this Mac it's iCloud Drive, since 22 Dec 2026: `BACKUP_COPY_DIR=<home>/Library/Mobile Documents/com~apple~CloudDocs/KMA-Backups/kma`
+(no quotes, though the path has a space; the auth stack's goes to
+`…/KMA-Backups/kma-auth`). Finder shows it as **iCloud Drive →
+KMA-Backups**, and so does icloud.com, from any computer. Before that it was
+`~/Desktop/KMA-Backups`, on the same disk; that folder is no longer
+updated and can be deleted. Docker Desktop could write there without a
+prompt; if it ever can't, `docker logs kma_backup` shows the `cp` error
+and the backup in `./backups/` is still taken.
+
+Setting one up:
 
 ```bash
-mkdir -p ~/Desktop/KMA-Backups/kma   # or wherever the second copy should live
-echo "BACKUP_COPY_DIR=$HOME/Desktop/KMA-Backups/kma" >> .env
+copy="$HOME/Library/Mobile Documents/com~apple~CloudDocs/KMA-Backups/kma"   # or an external drive
+mkdir -p "$copy"
+echo "BACKUP_COPY_DIR=$copy" >> .env
 docker compose up -d --force-recreate backup
 docker exec kma_backup sh /backup.sh   # take one now and confirm it copied
-ls ~/Desktop/KMA-Backups/kma
+./backup/check.sh                      # "Second copy  same file, in …"
 ```
 
 Using Google Drive instead of a plain folder: install **Google Drive for
