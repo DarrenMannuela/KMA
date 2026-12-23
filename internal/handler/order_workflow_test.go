@@ -96,6 +96,15 @@ func TestBuktiKasPaysInvoice(t *testing.T) {
 	if w := callOn(t, r, http.MethodPatch, "/invoice/971%2FPL%2F93", `{"status": "unpaid"}`); w.Code != http.StatusConflict {
 		t.Fatalf("manual unpaid while linked: %d", w.Code)
 	}
+	// The line that paid it can still be edited (its description, amount)
+	// while it keeps paying the same invoice.
+	w = callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"item_update": [{"id": `+itoa(line.Id)+`, "fields": {"description": "PELUNASAN TRANSFER", "invoice_id": "971/PL/93"}}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("edit the paying line: %d %s", w.Code, w.Body.String())
+	}
+	if invoiceRow(t, "971/PL/93").Status != "paid" {
+		t.Fatal("editing the paying line unpaid its invoice")
+	}
 	// A new Bukti Kas date moves the paid date.
 	callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"header_update": [{"id": "90/BK/KMA/93", "date": "2093-03-12", "description": ""}]}`)
 	if d := invoiceRow(t, "971/PL/93").PaidDate; d == nil || d.Format("2006-01-02") != "2093-03-12" {

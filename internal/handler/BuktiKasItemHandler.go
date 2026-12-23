@@ -76,7 +76,7 @@ func PostBuktiKasItem(c *gin.Context) {
 
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if item.InvoiceId != nil && *item.InvoiceId != "" {
-			order, err := checkInvoiceLink(tx, *item.InvoiceId, item.OrderId, 0)
+			order, err := checkInvoiceLink(tx, *item.InvoiceId, item.OrderId, 0, false)
 			if err != nil {
 				return err
 			}
@@ -133,7 +133,7 @@ func UpdateBuktiKasItem(c *gin.Context) {
 			existing.InvoiceId = nil
 		}
 		if existing.InvoiceId != nil {
-			order, err := checkInvoiceLink(tx, *existing.InvoiceId, existing.OrderId, existing.Id)
+			order, err := checkInvoiceLink(tx, *existing.InvoiceId, existing.OrderId, existing.Id, before.InvoiceId != nil && *before.InvoiceId == *existing.InvoiceId)
 			if err != nil {
 				return err
 			}

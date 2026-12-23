@@ -125,7 +125,7 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 		}
 		item.Header = dto.BuktiKasHeader{}
 		if item.InvoiceId != nil && *item.InvoiceId != "" {
-			order, err := checkInvoiceLink(tx, *item.InvoiceId, item.OrderId, 0)
+			order, err := checkInvoiceLink(tx, *item.InvoiceId, item.OrderId, 0, false)
 			if err != nil {
 				return err
 			}
@@ -161,7 +161,7 @@ func applyBuktiKasBatch(tx *gorm.DB, b *BuktiKasBatch, res *BuktiKasBatchResult)
 			}
 		}
 		if after.InvoiceId != nil {
-			order, err := checkInvoiceLink(tx, *after.InvoiceId, after.OrderId, after.Id)
+			order, err := checkInvoiceLink(tx, *after.InvoiceId, after.OrderId, after.Id, before.InvoiceId != nil && *before.InvoiceId == *after.InvoiceId)
 			if err != nil {
 				return err
 			}

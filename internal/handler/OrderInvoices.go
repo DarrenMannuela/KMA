@@ -199,7 +199,10 @@ func buktiKasDate(s string) (time.Time, bool) {
 // cancelled, belongs to the line's order (when it has one), and is unpaid
 // unless other lines already pay it (a payment in parts). It returns the
 // invoice's order, which the line then takes.
-func checkInvoiceLink(tx *gorm.DB, invoiceId string, lineOrder *string, lineId uint) (string, error) {
+// kept: the line paid this invoice before the edit too. Its other fields
+// (amount, description) can change then, though the invoice reads paid —
+// paid by this very line.
+func checkInvoiceLink(tx *gorm.DB, invoiceId string, lineOrder *string, lineId uint, kept bool) (string, error) {
 	var inv dto.Invoice
 	if err := tx.Where("id = ?", invoiceId).First(&inv).Error; err != nil {
 		return "", batchError{http.StatusBadRequest, fmt.Sprintf("Invoice %s doesn't exist", invoiceId)}
@@ -210,7 +213,7 @@ func checkInvoiceLink(tx *gorm.DB, invoiceId string, lineOrder *string, lineId u
 	if lineOrder != nil && *lineOrder != "" && *lineOrder != inv.OrderId {
 		return "", batchError{http.StatusBadRequest, fmt.Sprintf("Invoice %s belongs to order %s, not %s", invoiceId, inv.OrderId, *lineOrder)}
 	}
-	if inv.Status == "paid" {
+	if inv.Status == "paid" && !kept {
 		var others struct {
 			N   int64
 			Sum int64
