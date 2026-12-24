@@ -1,0 +1,13 @@
+# Runs server/kma-watchdog.sh once; kma-watchdog.timer starts it every 5
+# minutes. setup.sh fills in the two @…@ values and installs it as
+# /etc/systemd/system/kma-watchdog.service.
+[Unit]
+Description=KMA watchdog: starts any KMA stack that stopped answering
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+Environment="KMA_HOME=@KMA_HOME@"
+Environment="KMA_LOCAL_URL=@KMA_LOCAL_URL@"
+ExecStart=/bin/sh "@KMA_HOME@/KMA/server/kma-watchdog.sh"

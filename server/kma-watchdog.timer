@@ -1,0 +1,13 @@
+# Starts kma-watchdog.service 3 minutes after boot, then every 5 minutes.
+#   systemctl list-timers kma-watchdog      when it last ran and runs next
+#   sudo systemctl stop kma-watchdog.timer  pause it (start to resume)
+[Unit]
+Description=Check KMA every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

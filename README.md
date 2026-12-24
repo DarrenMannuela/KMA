@@ -541,7 +541,9 @@ only while Docker Desktop runs: turn on Docker Desktop's **Settings →
 General → Start Docker Desktop when you sign in**, or nothing comes back
 after the Mac restarts. (In September the backends sat stopped for over
 two weeks before anyone noticed.) A stack stopped with `docker compose
-stop` stays stopped until it's started again.
+stop` stays stopped until it's started again. On a Linux server Docker
+runs as a system service that starts at boot instead (see "Running on a
+server of its own" below).
 
 - **Health checks.** The backend is checked every 30s
   (`/api/v1/healthz`); Docker Desktop and `docker compose ps` show it as
@@ -572,6 +574,231 @@ stop` stays stopped until it's started again.
   then answers 503 "try again", not 401. A 401 sends the browser to the
   login page, so before this, a burst of page loads could sign everyone
   out. Only the auth service saying "this session is invalid" is a 401.
+
+## Running on a server of its own
+
+KMA can move off the Mac onto a server of its own: any computer running
+Linux that stays on (Ubuntu or Debian is easiest), in the shop or rented.
+The app doesn't change: the same three stacks run in Docker there. The
+scripts are in `server/`:
+
+| Script | Runs on | What it does |
+|---|---|---|
+| `setup.sh` | the server | the first install, fresh or from a bundle (`--replace` swaps out a copy already there); safe to run again |
+| `export.sh` | the Mac (or the server, to go back) | packs the data and settings into one file for `setup.sh` |
+| `deploy.sh` | the Mac | sends the code to the server and updates it there |
+| `update-all.sh` | the server | updates the three stacks in order, each backing up first |
+| `health.sh` | the server | says whether each container is up and healthy |
+| `kma-watchdog.sh`, `.service`, `.timer` | the server | the watchdog, as a systemd timer |
+
+**What the server needs.** 2 CPU cores, 2 GB of memory (4 GB is easier:
+building the app takes most of it for a minute), 20 GB of disk, and SSH.
+Intel or ARM both work, since everything is built on the server.
+`setup.sh` installs Docker if it's missing (with Docker's own script,
+after asking) and makes it start at boot.
+
+**A fresh install**, on the server:
+
+```bash
+sudo mkdir -p /opt/kma && sudo chown $USER /opt/kma
+git clone https://github.com/DarrenMannuela/KMA.git /opt/kma/KMA
+/opt/kma/KMA/server/setup.sh
+```
+
+It clones KMA-Auth and KMA-Frontend next to KMA, then asks:
+
+- how staff will open KMA: through Tailscale (recommended, as on the
+  Mac), an HTTPS address you set up yourself, or plain http on the shop's
+  network only;
+- the first admin's email and password (or it makes one up and shows it
+  once);
+- optionally, the Gmail account that sends invites, and a folder for the
+  second copy of the backups.
+
+From the answers it writes the three `.env` files with fresh secrets (the
+shared `AUTH_INTERNAL_KEY`, the two-factor key), starts KMA, KMA-Auth and
+KMA-Frontend in that order, waiting for each to be healthy, signs the
+Tailscale container in (it shows a link to approve) and installs the
+watchdog. Every answer can come from the environment instead (`KMA_URL`,
+`KMA_ADMIN_EMAIL` and the rest, listed at the top of `setup.sh`).
+
+**Moving from the Mac** keeps the address,
+`https://kma.corvus-grouper.ts.net`, so installed apps, bookmarks and
+every account, password and two-factor code carry on.
+
+**A practice run first.** KMA keeps running on the Mac, and nobody
+notices: on the Mac, `./server/deploy.sh you@server`, then
+`./server/export.sh` (no `--final`), copy the bundle over and run
+`setup.sh` with it on the server. The server builds everything (the slow
+part, 10 to 20 minutes the first time) and runs a copy of the data under
+the Tailscale name `kma-1`, as the Mac still has `kma`. Sign-in only works
+at the real address, so the copy isn't used. Run it as often as you like;
+moving day then takes about 10 minutes.
+
+**Moving day**, after hours, as staff are offline meanwhile:
+
+1. Send the newest code: `./server/deploy.sh you@server` on the Mac.
+2. On the Mac: `./server/export.sh --final`. It stops the backend, the
+   auth service and the Mac's watchdog (`launchctl unload -w`, so it stays
+   off after a restart too), takes fresh backups, and packs the database,
+   the photos, the accounts and the two `.env` files into
+   `kma-move-<date>.tar` next to the three folders. `KMA_YES=1` skips its
+   question.
+3. Free the Tailscale name: on the Mac, `tailscale serve --https=443 off`
+   and `tailscale set --hostname=kma-old-mac`. If the name was set in the
+   admin console, that wins: there, **Machines → kma → ⋯ → Edit machine
+   name**.
+4. `scp ../kma-move-<date>.tar you@server:`, then on the server:
+   `/opt/kma/KMA/server/setup.sh --replace ~/kma-move-<date>.tar`
+   (`--replace` only when the server already has a copy, such as the
+   practice run's). It checks both databases first (SQLite's integrity
+   check) and changes nothing if either fails. Then it puts the database,
+   the photos and the accounts in place with the Mac's settings: the same
+   keys, so sessions and two-factor codes still work. Whatever the server
+   had is set aside as `before-setup-<date>` (the databases and photos in
+   `db_data/` and `auth_db_data/`, the settings as
+   `.env.before-setup-<date>`), never deleted. Its own backup folder is
+   kept. Last, it asks Tailscale for the name `kma` again, now that the
+   Mac let go of it. If the name is still taken, setup says so and how to
+   fix it.
+5. Open the address, sign in, and open an order with photos.
+6. On the Mac, `docker compose down` in KMA-Frontend, KMA-Auth and KMA
+   (only the containers go; the data stays in the folders, as one more
+   copy), and delete the bundle from both computers: it holds the secrets
+   and the accounts' password hashes.
+
+What `setup.sh` does with a bundle, in short:
+
+- **The server has no data yet** (nothing entered, or nothing there):
+  the bundle's data, accounts and settings go in.
+- **The server holds records**: nothing is replaced without `--replace`,
+  which asks first. Restoring a backup is `backup/restore.sh`'s job.
+- **The data, the accounts and the settings move together**, never one
+  on its own: the accounts need the settings' keys, as two-factor secrets
+  are encrypted with `AUTH_TOTP_ENCRYPTION_KEY`.
+
+While it works, the watchdog leaves the server alone.
+
+**Going back**, if the server isn't working out:
+
+1. On the server: `KMA/server/export.sh --final`. That packs what was
+   entered there, and stops its backend, auth service and watchdog.
+2. Copy that bundle to the Mac.
+3. On the server, rename its Tailscale device and stop it:
+   `docker exec kma_tailscale tailscale --socket=/tmp/tailscaled.sock set --hostname=kma-server-off`,
+   then `docker compose --profile tailscale down` in KMA-Frontend.
+4. On the Mac:
+   - `docker compose up -d` in KMA, KMA-Auth and KMA-Frontend;
+   - restore the bundle's `kma.sqlite.gz` and `auth.sqlite.gz` with each
+     stack's `backup/restore.sh`, and unpack `kma-uploads.tar.gz` into
+     `KMA/uploads`;
+   - `tailscale set --hostname=kma`, `tailscale serve --bg 8088`, and
+     `launchctl load -w ~/Library/LaunchAgents/com.kma.watchdog.plist`.
+
+**Double-click scripts.** The steps above, from the practice run to
+going back, also come as `.command` files you double-click on the Mac.
+They're kept outside the repositories, in a folder on the Mac's Desktop
+(KMA Server Setup), next to a guide and a buying list. They only call
+these scripts, so they don't go out of date when the code changes.
+
+**Tested** on 24 Dec 2026, never with the live data:
+
+- **On a throwaway Linux machine** (Docker 29 inside Docker, with a copy
+  of the demo data):
+  - a fresh install;
+  - a move with `export.sh --final` and the bundle. Every client, order,
+    invoice and delivery came across, with the photos and the accounts,
+    and the old password still signed in;
+  - a start by hand before setup had run;
+  - running setup again;
+  - the watchdog with one stack stopped, with everything down, and while
+    paused;
+  - `update-all.sh` and `check.sh`.
+- **With the double-click scripts, over SSH to a pretend server** (with
+  a stand-in for `docker`, and on the Mac for `docker`, `tailscale` and
+  `launchctl`):
+  - the practice run twice: the second set the first copy aside;
+  - an update: a new file arrived, a deleted one went, ignored files and
+    the server's data and settings stayed;
+  - the check;
+  - the move;
+  - going back: a client and a photo added on the server came back to
+    the Mac.
+- **Settings**:
+  - a server set up on its own and then given the bundle took the
+    bundle's keys, kept its backup folder and switched to Tailscale;
+  - a server holding records kept its own settings;
+  - answering no to `--replace` changed nothing.
+
+The Tailscale branch and Debian's apt step were tested with a stand-in for
+`docker`, and the systemd units passed `systemd-analyze verify`. Not yet
+on a real server, nor with a real Tailscale sign-in.
+
+**Updates after the move.** Test on the Mac as now, then run
+`./server/deploy.sh you@server`. It copies the code (never the data, the
+`.env` files, `node_modules` or `.git`; whatever `.gitignore` leaves out
+stays out; uncommitted changes go too) and runs `update-all.sh` there,
+which updates KMA, KMA-Auth and KMA-Frontend in order, each taking a
+backup first, removes the images the rebuild replaced, and ends with
+`health.sh`. Or commit, push, and on the server run
+`KMA/server/update-all.sh --pull`. Pick one way and keep to it:
+`deploy.sh` overwrites the server's files with the Mac's, so mixing the
+two leaves git on the server with changes it didn't expect.
+
+**Day to day on the server:**
+
+```bash
+/opt/kma/KMA/server/health.sh             # is everything up?
+journalctl -u kma-watchdog                # did the watchdog have to start anything?
+docker logs kma_backend --since 1h        # the backend's log
+sudo /opt/kma/KMA/backup/check.sh         # practise a restore (sudo: the containers own the files)
+```
+
+**Who can reach it.**
+
+- **Tailscale** (`https://<name>.<tailnet>.ts.net`): nginx listens on
+  `127.0.0.1:8088` only, and KMA's Tailscale container (KMA-Frontend's
+  README, "Tailscale in its own container") passes the tailnet's HTTPS
+  address to it. Nothing is open to the internet or the shop's network.
+  Keep the server's firewall closed except SSH (Ubuntu:
+  `sudo ufw allow OpenSSH && sudo ufw enable`).
+- **Your own HTTPS address**: nginx listens on `127.0.0.1:8088`, and a
+  proxy you run (Caddy, a Cloudflare tunnel) passes the address to it.
+  `setup.sh` sets the auth service's allowed origin and cookie domain from
+  the address.
+- **Plain http on the shop's network**: port 80 on every network the
+  server is on. The auth service then runs in development mode, because
+  browsers don't keep the Secure cookies production asks for over plain
+  http. Browsers mark it "Not secure", and the app can't be installed
+  from it.
+
+**Backups on the server** are the same containers, daily (`setup.sh`
+sets `BACKUP_EVERY_DAYS=1`, as on the Mac). There's no iCloud there, so
+the second copy (`BACKUP_COPY_DIR`, see Backups below) goes to an
+external drive mounted on the server, or to a folder that rclone copies
+to Google Drive:
+
+```bash
+sudo apt install rclone && rclone config     # once: add Google Drive, named gdrive
+crontab -e                                   # then add:
+# 30 * * * * rclone copy /mnt/kma-backups gdrive:KMA-Backups
+```
+
+The auth backups hold every account's password hash: keep that Drive
+folder to yourself. `setup.sh` clears a `BACKUP_COPY_DIR` that came from
+the Mac (the iCloud path doesn't exist on the server) and asks for a new
+one.
+
+**The watchdog** checks the app on the server itself every 5 minutes
+(`http://127.0.0.1:8088`, not the Tailscale address), starts any stack
+that doesn't answer, and restarts the Tailscale container when it's
+unhealthy. It leaves everything alone while `setup.sh`, `update-all.sh` or a
+`restore.sh` works: they put a `.kma-maintenance` file next to the three
+folders (ignored after an hour, should one be left behind). To pause it
+by hand: `sudo systemctl stop kma-watchdog.timer` (and `start` to resume).
+To get its messages on a phone, `sudo systemctl edit kma-watchdog`, add
+`[Service]` and `Environment=KMA_ALERT_URL=https://ntfy.sh/<a-long-random-name>`
+underneath, and subscribe to that name in the ntfy app.
 
 ## Backups
 
@@ -687,6 +914,11 @@ Things preserved in that container's setup, in case they regress:
   (`backup/Dockerfile`) instead of installed at every start, which needed
   the internet: booting without a connection left the container
   crash-looping with no backups.
+- An empty database file counts as "nothing to back up yet". On a fresh
+  install the backup container starts while the database is still the
+  empty file the sqlite container made, and that used to be logged as a
+  failed backup and kept as a `.bad` file (found setting up a server, 24
+  Dec 2026).
 
 ## Watchdog
 
@@ -737,6 +969,14 @@ the file in place doesn't change what launchd already loaded):
 cp watchdog/kma-watchdog.sh ~/Library/Scripts/kma-watchdog.sh
 launchctl kickstart -k gui/$(id -u)/com.kma.watchdog
 ```
+
+**On a server of its own**, `server/kma-watchdog.sh` does the same job
+as a systemd timer, and `setup.sh` installs it (see "Running on a server
+of its own"). After a move the Mac's LaunchAgent has to go, or it would
+start the Mac's old copy again whenever the address doesn't answer:
+`export.sh --final` unloads it with `-w`, so it stays off after a restart
+too. Keep the file: going back loads it again. On the server,
+`export.sh --final` stops its timer the same way, for a move back.
 
 ## Photos
 
