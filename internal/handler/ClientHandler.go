@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
@@ -43,11 +44,57 @@ func PostClient(c *gin.Context) {
 		return
 	}
 
+	newClient.ClientName = tidyName(newClient.ClientName)
+	if newClient.ClientName == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": clientNameMissing})
+		return
+	}
+	if taken, err := clientNameTaken(db, newClient.ClientName, 0); err != nil {
+		dbError(c, err)
+		return
+	} else if taken {
+		c.JSON(http.StatusConflict, gin.H{"error": "This client already exists"})
+		return
+	}
 	if result := db.Create(&newClient); result.Error != nil {
 		createError(c, result.Error, "This client already exists")
 		return
 	}
 	c.JSON(201, newClient)
+}
+
+// clientNameMissing: a name of only spaces was saved as a client with no
+// name, a blank row nobody could pick on an order.
+const clientNameMissing = "A client needs a name"
+
+// tidyName drops the spaces around a client's name and squeezes the runs
+// inside it to one: a browser shows "PT  ABC " as "PT ABC", so a second
+// client typed that way looked like an identical twin in every list.
+func tidyName(name string) string {
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// clientNameTaken says whether another client already has this name,
+// ignoring case and spacing (see tidyName): the form upper-cases names, but
+// "  PT ABC  " got past as a second PT ABC that looked the same in every
+// list. There's no unique index on the name (older data may hold
+// duplicates, some saved before the spacing was tidied), so the names are
+// compared here, in Go; there are only ever a few hundred clients.
+func clientNameTaken(db *gorm.DB, name string, exceptID uint64) (bool, error) {
+	var rows []struct {
+		Id         uint64
+		ClientName string
+	}
+	if err := db.Model(&dto.Client{}).Select("id, client_name").Where("id <> ?", exceptID).Scan(&rows).Error; err != nil {
+		return false, err
+	}
+	want := strings.ToUpper(tidyName(name))
+	for _, r := range rows {
+		if strings.ToUpper(tidyName(r.ClientName)) == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func UpdateClient(c *gin.Context) {
@@ -77,7 +124,19 @@ func UpdateClient(c *gin.Context) {
 
 	updates := map[string]interface{}{}
 	if _, ok := raw["client_name"]; ok {
-		updates["client_name"] = body.ClientName
+		name := tidyName(body.ClientName)
+		if name == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": clientNameMissing})
+			return
+		}
+		if taken, err := clientNameTaken(db, name, existing.Id); err != nil {
+			dbError(c, err)
+			return
+		} else if taken {
+			c.JSON(http.StatusConflict, gin.H{"error": "This client already exists"})
+			return
+		}
+		updates["client_name"] = name
 	}
 	if _, ok := raw["address"]; ok {
 		updates["address"] = body.Address

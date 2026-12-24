@@ -218,6 +218,25 @@ so a partial update never zeroes out the rest of the row.
 - `GET/PUT /api/v1/budget`, `/api/v1/recurring-cost` (CRUD) and
   `POST /api/v1/recurring-cost/post-month` (adds the month's Kas Bon;
   posting a month twice adds nothing).
+  - **A posted line deleted afterwards** makes its cost due again: `GET`
+    shows its `last_posted` as `""`, and posting the month again adds that
+    cost (only it). It stayed "posted", so the month was quietly short.
+    Lines carry no link to their cost, so a line counts as the cost's when a
+    Kas Bon dated that month has an operation line with its category and
+    description, whatever its price (`recurringLineGone`).
+  - `post-month` takes an optional `description` for the new Kas Bon (the
+    frontend sends "BIAYA RUTIN DESEMBER 2026" in the app's language);
+    without one it stays "RECURRING COSTS 2026-12".
+- **Client names** are tidied on create and update (no spaces around them,
+  one space between words: `tidyName`), and a name another client already
+  has, ignoring case and spacing, is refused with `409` "This client
+  already exists": "  pt abc  " or "PT  ABC" used to save as a second
+  client that looked the same everywhere (a browser shows runs of spaces as
+  one). There's no unique index on the name (older data may hold
+  duplicates, some with extra spaces), so `clientNameTaken` compares the
+  tidied names in Go. A name that's empty once tidied (only spaces, or
+  none) is refused with `400` "A client needs a name"; it was saved as a
+  blank client.
 - `/docs/kma.yaml` + `/swagger/*` — OpenAPI spec and Swagger UI.
 - `/uploads/client-items/*` — catalogue photos, gated by the same
   `RequireAuth` as the API itself (not a public static folder). A photo
@@ -289,6 +308,34 @@ write. `internal/handler/concurrency_test.go` covers these.
   the transaction, and a paid invoice can't be set unpaid while a Bukti Kas
   line pays it (`409`). A Bukti Kas line can't be linked to an invoice that
   other lines already pay in full.
+- **Instalments through Bukti Kas.** Several Bukti Kas lines can pay one
+  invoice. After every change to the lines linked to an invoice,
+  `reconcileInvoicePayments` adds up their prices: the invoice is paid only
+  once they reach what it asks for (`invoiceDue`), dated by the latest
+  line's Bukti Kas, and unpaid otherwise (so removing the line that
+  completed it makes it unpaid again). A single line used to mark the whole
+  invoice paid whatever its amount. While lines are paying it, marking it
+  paid by hand is refused with `409` "This invoice is being paid in parts
+  by Bukti Kas lines. Record the rest there." (tested in
+  `TestBuktiKasPaysInvoiceInParts`).
+- **A line-paid invoice follows its amount.** After an invoice edit (a DP's
+  percentage, a discount) and after the order's items change
+  (`syncOrderInvoices`), `reconcileOrderPayments` re-checks the order's
+  invoices that Bukti Kas lines pay: raised past what the lines add up to,
+  one is unpaid again; lowered back, it's paid, dated by its last line. It
+  stayed paid at the new amount, and the gap counted as cash in. Invoices
+  without lines (paid by hand) aren't touched, and nothing is written when
+  the status and date already match (tested in
+  `TestLinePaidInvoiceFollowsItsAmount`).
+- **An invoice edit brings the order's invoices in line.** After a `PATCH`
+  that touches an invoice's sums (total, DP, discount, remaining, AR, type
+  or order), `followOrderAmounts` runs `syncOrderInvoices` for the order
+  (only when it has items, as on create), so a Pelunasan asks for what's
+  left after its DP's new amount; it kept the old DP, and a Bukti Kas line
+  for the new amount left it unpaid. A discount saved on a DP or Pelunasan
+  is copied to the other of the pair (`shareDiscount`, in its history as
+  "recalculated"), since the DP's paper prints PELUNASAN less it (tested in
+  `TestPelunasanFollowsItsDP`).
 - **Deliveries stop at what was ordered.** Adding a delivery line, changing
   one, moving a delivery to another order, or restoring a delivery or line
   from the bin answers `409` "Order … has 50 of KAOS - L, and this would

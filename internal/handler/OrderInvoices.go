@@ -169,7 +169,7 @@ func syncOrderInvoices(tx *gorm.DB, orderId string) error {
 			return err
 		}
 	}
-	return nil
+	return reconcileOrderPayments(tx, orderId)
 }
 
 // ── Bukti Kas lines that pay an invoice ──
@@ -260,12 +260,28 @@ func reconcileInvoicePayments(tx *gorm.DB, invoiceIds map[string]bool) error {
 		if err := tx.Where("id = ?", id).First(&inv).Error; err != nil {
 			continue // deleted since: nothing to set
 		}
-		var dates []string
+		var lines []struct {
+			Date  string
+			Price int64
+		}
 		if err := tx.Table("bukti_kas_items AS i").Joins("JOIN bukti_kas_headers AS h ON h.id = i.header_id").
-			Where("i.invoice_id = ?", id).Pluck("h.date", &dates).Error; err != nil {
+			Where("i.invoice_id = ?", id).Select("h.date AS date, i.price AS price").Scan(&lines).Error; err != nil {
 			return err
 		}
-		if len(dates) == 0 {
+		// Paid once its lines add up to what it asks for: an instalment
+		// leaves it unpaid (it marked the whole invoice paid, and the rest
+		// could then never be recorded), and the line that completes it
+		// dates the payment.
+		var sum int64
+		var paid *time.Time
+		for _, l := range lines {
+			sum += l.Price
+			if t, ok := buktiKasDate(l.Date); ok && (paid == nil || t.After(*paid)) {
+				tt := t
+				paid = &tt
+			}
+		}
+		if len(lines) == 0 || sum < invoiceDue(inv) {
 			if inv.Status == "paid" {
 				if err := tx.Model(&dto.Invoice{}).Where("id = ?", id).Updates(map[string]interface{}{"status": "unpaid", "paid_date": nil}).Error; err != nil {
 					return err
@@ -278,12 +294,8 @@ func reconcileInvoicePayments(tx *gorm.DB, invoiceIds map[string]bool) error {
 			}
 			continue
 		}
-		var paid *time.Time
-		for _, d := range dates {
-			if t, ok := buktiKasDate(d); ok && (paid == nil || t.Before(*paid)) {
-				tt := t
-				paid = &tt
-			}
+		if inv.Status == "paid" && inv.PaidDate != nil && paid != nil && inv.PaidDate.Equal(*paid) {
+			continue // as it was: nothing to write or to add to its history
 		}
 		if err := tx.Model(&dto.Invoice{}).Where("id = ?", id).Updates(map[string]interface{}{"status": "paid", "paid_date": paid}).Error; err != nil {
 			return err
@@ -295,6 +307,28 @@ func reconcileInvoicePayments(tx *gorm.DB, invoiceIds map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// reconcileOrderPayments re-checks the order's invoices that Bukti Kas lines
+// pay, after their amounts may have changed (items changed, a DP's
+// percentage or a discount edited): one whose lines no longer reach its new
+// amount is unpaid again, and one they now cover is paid. It stayed paid at
+// Rp 612.000 with Rp 510.000 of lines, and the gap counted as cash in.
+// Invoices without lines (paid by hand, or not at all) aren't touched.
+func reconcileOrderPayments(tx *gorm.DB, orderId string) error {
+	if orderId == "" {
+		return nil
+	}
+	var ids []string
+	if err := tx.Table("bukti_kas_items AS i").Joins("JOIN invoices AS v ON v.id = i.invoice_id").
+		Where("v.order_id = ? AND v.status <> ?", orderId, "cancelled").Distinct().Pluck("i.invoice_id", &ids).Error; err != nil {
+		return err
+	}
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		set[id] = true
+	}
+	return reconcileInvoicePayments(tx, set)
 }
 
 // recordPayment writes an invoice paid (or unpaid again) through a Bukti

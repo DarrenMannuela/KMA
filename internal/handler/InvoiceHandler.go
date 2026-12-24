@@ -265,6 +265,19 @@ func UpdateInvoice(c *gin.Context) {
 					return batchError{http.StatusConflict, "This invoice is paid by a Bukti Kas line. Unlink or delete that line to make it unpaid."}
 				}
 			}
+			// Being paid in instalments through Bukti Kas: the rest goes
+			// there too. Marked paid by hand, its amount would count again
+			// on top of the instalments, and the next change to a line
+			// would set it back to unpaid.
+			if body.Status == "paid" && cur.Status != "paid" {
+				var linked int64
+				if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", cur.Id).Count(&linked).Error; err != nil {
+					return err
+				}
+				if linked > 0 {
+					return batchError{http.StatusConflict, "This invoice is being paid in parts by Bukti Kas lines. Record the rest there."}
+				}
+			}
 		}
 
 		res := tx.Model(&dto.Invoice{}).Where("id = ?", cur.Id).Updates(updates)
@@ -277,18 +290,48 @@ func UpdateInvoice(c *gin.Context) {
 		if err := recordInvoiceEdit(tx, cur, newId, updates); err != nil {
 			return err
 		}
-		if newId == cur.Id {
-			return nil
+		if newId != cur.Id {
+			// A sheet left under the new number (its invoice long gone) gives way.
+			if err := tx.Where("invoice_id = ?", newId).Delete(&dto.InvoiceSheet{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&dto.InvoiceSheet{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error; err != nil {
+				return err
+			}
+			// Bukti Kas lines paying it point at the new number too.
+			if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error; err != nil {
+				return err
+			}
 		}
-		// A sheet left under the new number (its invoice long gone) gives way.
-		if err := tx.Where("invoice_id = ?", newId).Delete(&dto.InvoiceSheet{}).Error; err != nil {
-			return err
+		// A DP and its Pelunasan carry one discount: the DP's paper prints
+		// PELUNASAN less it, so a discount changed on one changes the other
+		// (the DP paper said 200,000 while the Pelunasan billed 150,000).
+		if _, ok := updates["discount"]; ok && (typ == "dp" || typ == "pelunasan") {
+			if err := shareDiscount(tx, orderId, typ, newId, body.Discount); err != nil {
+				return err
+			}
 		}
-		if err := tx.Model(&dto.InvoiceSheet{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error; err != nil {
-			return err
+		// Its sums may have changed (a DP's percentage, a discount, its type
+		// or order): the order's invoices follow, as on an item change, so a
+		// Pelunasan asks for what's left after the DP's new amount (it kept
+		// the old one, and a line paying the new amount left it unpaid).
+		// That re-checks the ones Bukti Kas lines pay, too.
+		amounts := false
+		for _, k := range []string{"total", "down_payment", "discount", "remaining", "ar_receivable", "type", "order_id"} {
+			if _, ok := updates[k]; ok {
+				amounts = true
+			}
 		}
-		// Bukti Kas lines paying it point at the new number too.
-		return tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error
+		orders := []string{orderId}
+		if cur.OrderId != orderId {
+			orders = append(orders, cur.OrderId)
+		}
+		for _, o := range orders {
+			if err := followOrderAmounts(tx, o, amounts); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -307,6 +350,56 @@ func UpdateInvoice(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, updated)
+}
+
+// shareDiscount gives the order's other invoice of the DP / Pelunasan pair
+// the discount just saved on one of them.
+func shareDiscount(tx *gorm.DB, orderId, typ, exceptId string, discount *int64) error {
+	other := "pelunasan"
+	if typ == "pelunasan" {
+		other = "dp"
+	}
+	var sib dto.Invoice
+	if err := tx.Where("order_id = ? AND type = ? AND id <> ? AND status <> ?", orderId, other, exceptId, "cancelled").First(&sib).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	was, now := int64(0), int64(0)
+	if sib.Discount != nil {
+		was = *sib.Discount
+	}
+	if discount != nil {
+		now = *discount
+	}
+	if was == now {
+		return nil
+	}
+	if err := tx.Model(&dto.Invoice{}).Where("id = ?", sib.Id).Update("discount", now).Error; err != nil {
+		return err
+	}
+	after := sib
+	after.Discount = &now
+	return record(tx, change{kind: "invoice", recordId: sib.Id, orderId: strPtr(sib.OrderId), action: "recalculated",
+		changes: changedFields(sib, after, "discount")})
+}
+
+// followOrderAmounts brings an order's invoices in line after one of them
+// changed: their sums from its items (only when it has items, as a new
+// invoice does: an order without them has no sum to follow), then the
+// paid status of those Bukti Kas lines pay.
+func followOrderAmounts(tx *gorm.DB, orderId string, amounts bool) error {
+	if amounts {
+		var items int64
+		if err := tx.Model(&dto.Items{}).Where("order_id = ?", orderId).Count(&items).Error; err != nil {
+			return err
+		}
+		if items > 0 {
+			return syncOrderInvoices(tx, orderId) // re-checks the line-paid ones at its end
+		}
+	}
+	return reconcileOrderPayments(tx, orderId)
 }
 
 // recordInvoiceEdit writes an invoice edit to its history: a new number,

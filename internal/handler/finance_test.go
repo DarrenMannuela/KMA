@@ -195,6 +195,45 @@ func TestRecurringCostsPostOncePerMonth(t *testing.T) {
 	}
 }
 
+// A posted line deleted afterwards makes its cost due again for that month
+// (it stayed "added", so the month was quietly short); the others aren't
+// posted twice.
+func TestRecurringCostLineDeletedIsDueAgain(t *testing.T) {
+	r := financeRouter()
+	r.GET("/recurring-cost", GetRecurringCosts)
+	for _, body := range []string{
+		`{"category": "TRANSPORT", "description": "BENSIN KURIR", "price": 400000, "active": true}`,
+		`{"category": "LISTRIK", "description": "TOKEN LISTRIK", "price": 300000, "active": true}`,
+	} {
+		if w := callOn(t, r, http.MethodPost, "/recurring-cost", body); w.Code != http.StatusCreated {
+			t.Fatalf("create: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if w := callOn(t, r, http.MethodPost, "/recurring-cost/post-month", `{"month": "2091-03", "header_id": "03/KB/91", "date": "2091-03-01"}`); w.Code != http.StatusOK {
+		t.Fatalf("post: %d %s", w.Code, w.Body.String())
+	}
+	if err := Connect().Where("header_id = ? AND description = ?", "03/KB/91", "BENSIN KURIR").Delete(&dto.OperationItem{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var costs []dto.RecurringCost
+	json.Unmarshal(callOn(t, r, http.MethodGet, "/recurring-cost", "").Body.Bytes(), &costs)
+	for _, rc := range costs {
+		if rc.Description == "BENSIN KURIR" && rc.LastPosted != "" {
+			t.Errorf("deleted line still counts as added for %q", rc.LastPosted)
+		}
+		if rc.Description == "TOKEN LISTRIK" && rc.LastPosted != "2091-03" {
+			t.Errorf("the line still there shows last posted %q", rc.LastPosted)
+		}
+	}
+	w := callOn(t, r, http.MethodPost, "/recurring-cost/post-month", `{"month": "2091-03", "header_id": "04/KB/91", "date": "2091-03-02"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("post again: %d %s", w.Code, w.Body.String())
+	}
+	if _, op := countLines("04/KB/91"); op != 1 {
+		t.Errorf("posting again added %d lines, want only the deleted one", op)
+	}
+}
+
 func TestBudgetsUpsert(t *testing.T) {
 	r := financeRouter()
 	callOn(t, r, http.MethodPut, "/budget", `{"scope": "operation", "category": "TRANSPORT", "amount": 1000000}`)

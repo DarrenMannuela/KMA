@@ -62,12 +62,46 @@ func PutBudget(c *gin.Context) {
 }
 
 func GetRecurringCosts(c *gin.Context) {
+	db := Connect()
 	var costs []dto.RecurringCost
-	if err := Connect().Order("category, description").Find(&costs).Error; err != nil {
+	if err := db.Order("category, description").Find(&costs).Error; err != nil {
 		dbError(c, err)
 		return
 	}
+	// A month whose line was deleted since isn't "added": the cost shows as
+	// still to add (it said "all added" with the cost missing).
+	for i := range costs {
+		gone, err := recurringLineGone(db, costs[i])
+		if err != nil {
+			dbError(c, err)
+			return
+		}
+		if gone {
+			costs[i].LastPosted = ""
+		}
+	}
 	c.JSON(http.StatusOK, costs)
+}
+
+// recurringLineGone says whether the Kas Bon line posted for a cost's last
+// month is no longer there: no operation line in a Kas Bon dated that month
+// with its category and description (any price, so an edited amount still
+// counts). Lines carry no link to the cost they came from, so they're
+// matched by what they say.
+func recurringLineGone(db *gorm.DB, rc dto.RecurringCost) (bool, error) {
+	if rc.LastPosted == "" {
+		return false, nil
+	}
+	desc := rc.Description
+	if desc == "" {
+		desc = rc.Category
+	}
+	var n int64
+	err := db.Table("operation_items AS oi").
+		Joins("JOIN finance_headers AS h ON h.id = oi.header_id").
+		Where("substr(h.date, 1, 7) = ? AND UPPER(TRIM(oi.category)) = UPPER(TRIM(?)) AND UPPER(TRIM(oi.description)) = UPPER(TRIM(?))", rc.LastPosted, rc.Category, desc).
+		Count(&n).Error
+	return n == 0, err
 }
 
 func PostRecurringCost(c *gin.Context) {
@@ -154,6 +188,9 @@ type postRecurringRequest struct {
 	Month    string `json:"month"`     // "2026-10"
 	HeaderId string `json:"header_id"` // the new Kas Bon's ID
 	Date     string `json:"date"`      // its date, in that month
+	// The Kas Bon's description, in the app's language; "RECURRING COSTS
+	// 2026-10" when not given.
+	Description string `json:"description"`
 }
 
 // PostRecurringMonth adds one Kas Bon for the month holding a line for every
@@ -175,10 +212,24 @@ func PostRecurringMonth(c *gin.Context) {
 	}
 	var posted []dto.OperationItem
 	err := Connect().Transaction(func(tx *gorm.DB) error {
-		var due []dto.RecurringCost
-		if err := tx.Where("active = ? AND (last_posted = '' OR last_posted IS NULL OR last_posted < ?)", true, req.Month).
-			Order("category, description").Find(&due).Error; err != nil {
+		var active []dto.RecurringCost
+		if err := tx.Where("active = ? AND (last_posted = '' OR last_posted IS NULL OR last_posted <= ?)", true, req.Month).
+			Order("category, description").Find(&active).Error; err != nil {
 			return err
+		}
+		// Not posted for this month yet, or posted and its line deleted since.
+		var due []dto.RecurringCost
+		for _, rc := range active {
+			if rc.LastPosted == req.Month {
+				gone, err := recurringLineGone(tx, rc)
+				if err != nil {
+					return err
+				}
+				if !gone {
+					continue
+				}
+			}
+			due = append(due, rc)
 		}
 		if len(due) == 0 {
 			return nil
@@ -188,7 +239,11 @@ func PostRecurringMonth(c *gin.Context) {
 		if n > 0 {
 			return batchError{http.StatusConflict, fmt.Sprintf("Kas Bon %s already exists", req.HeaderId)}
 		}
-		h := dto.FinanceHeader{Id: req.HeaderId, Date: req.Date, Description: "RECURRING COSTS " + req.Month}
+		desc := strings.TrimSpace(req.Description)
+		if desc == "" || len(desc) > 200 {
+			desc = "RECURRING COSTS " + req.Month
+		}
+		h := dto.FinanceHeader{Id: req.HeaderId, Date: req.Date, Description: desc}
 		if err := tx.Create(&h).Error; err != nil {
 			return err
 		}

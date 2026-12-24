@@ -142,3 +142,33 @@ func TestPhotoFilePathStaysInThePhotoFolder(t *testing.T) {
 		}
 	}
 }
+
+// The same client can't be added twice: "  dup co  " is DUP CO again, with
+// the spaces around it trimmed off what's saved.
+func TestAClientNameIsNotAddedTwice(t *testing.T) {
+	if w := call(t, http.MethodPost, "/client", `{"client_name":"DUP CO"}`); w.Code >= 300 {
+		t.Fatalf("creating a client: %d %s", w.Code, w.Body)
+	}
+	if w := call(t, http.MethodPost, "/client", `{"client_name":"  dup co  "}`); w.Code != http.StatusConflict {
+		t.Errorf("the same name with spaces around it: %d %s, want 409", w.Code, w.Body)
+	}
+	if w := call(t, http.MethodPost, "/client", `{"client_name":"DUP  CO "}`); w.Code != http.StatusConflict {
+		t.Errorf("the same name with two spaces inside: %d %s, want 409", w.Code, w.Body)
+	}
+	w := call(t, http.MethodPost, "/client", `{"client_name":"  NEW   CO  "}`)
+	if w.Code >= 300 {
+		t.Fatalf("creating a client: %d %s", w.Code, w.Body)
+	}
+	var made struct {
+		ClientName string `json:"client_name"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &made)
+	if made.ClientName != "NEW CO" {
+		t.Errorf("saved as %q, want the spaces tidied", made.ClientName)
+	}
+	for _, body := range []string{`{"client_name":"   "}`, `{"client_name":""}`, `{}`} {
+		if w := call(t, http.MethodPost, "/client", body); w.Code != http.StatusBadRequest {
+			t.Errorf("a client with no name %s: %d %s, want 400", body, w.Code, w.Body)
+		}
+	}
+}

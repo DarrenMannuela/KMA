@@ -133,3 +133,114 @@ func TestBuktiKasPaysInvoice(t *testing.T) {
 		t.Fatal("deleting the line didn't unpay")
 	}
 }
+
+// An invoice paid in instalments: each Bukti Kas line pays part of it, it
+// stays unpaid until they add up to its amount, and the line that completes
+// it dates the payment. Meanwhile it can't be marked paid by hand.
+func TestBuktiKasPaysInvoiceInParts(t *testing.T) {
+	r := workflowRouter()
+	date := time.Date(2093, 4, 1, 0, 0, 0, 0, time.UTC)
+	seed(t, &dto.Orders{Id: "973/KMA/93", Date: date})
+	seed(t, &dto.Invoice{Id: "973/PL/93", OrderId: "973/KMA/93", Type: "pelunasan", Total: 600, Remaining: 600, ArReceivable: 600, Tanggal: date, Status: "unpaid"})
+
+	w := callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"new_headers": [{"id": "91/BK/KMA/93", "date": "2093-04-10"}], "item_create": [{"header_id": "91/BK/KMA/93", "description": "CICILAN 1", "price": 200, "invoice_id": "973/PL/93"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("first instalment: %d %s", w.Code, w.Body.String())
+	}
+	if inv := invoiceRow(t, "973/PL/93"); inv.Status != "unpaid" || inv.PaidDate != nil {
+		t.Fatalf("paid by part of it: %s %v", inv.Status, inv.PaidDate)
+	}
+	if w := callOn(t, r, http.MethodPatch, "/invoice/973%2FPL%2F93", `{"status": "paid", "paid_date": "2093-04-11T00:00:00Z"}`); w.Code != http.StatusConflict {
+		t.Fatalf("marked paid by hand while paid in parts: %d", w.Code)
+	}
+	w = callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"new_headers": [{"id": "92/BK/KMA/93", "date": "2093-04-20"}], "item_create": [{"header_id": "92/BK/KMA/93", "description": "CICILAN 2", "price": 400, "invoice_id": "973/PL/93"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("second instalment: %d %s", w.Code, w.Body.String())
+	}
+	inv := invoiceRow(t, "973/PL/93")
+	if inv.Status != "paid" || inv.PaidDate == nil || inv.PaidDate.Format("2006-01-02") != "2093-04-20" {
+		t.Fatalf("not paid by the last instalment: %s %v", inv.Status, inv.PaidDate)
+	}
+	// A third line, once it's paid in full, is refused.
+	w = callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"item_create": [{"header_id": "92/BK/KMA/93", "description": "LAGI", "price": 1, "invoice_id": "973/PL/93"}]}`)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("a line past the full amount: %d %s", w.Code, w.Body.String())
+	}
+	// Taking the last instalment away leaves it part paid again.
+	var last dto.BuktiKasItem
+	Connect().Where("header_id = ?", "92/BK/KMA/93").First(&last)
+	callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"item_delete": [`+itoa(last.Id)+`]}`)
+	if inv := invoiceRow(t, "973/PL/93"); inv.Status != "unpaid" || inv.PaidDate != nil {
+		t.Fatalf("after deleting the last instalment: %s %v", inv.Status, inv.PaidDate)
+	}
+}
+
+// An invoice its Bukti Kas lines pay in full follows its amount: raised past
+// what the lines add up to, it's unpaid again (it stayed paid, and the gap
+// counted as cash in); lowered back, they cover it and it's paid.
+func TestLinePaidInvoiceFollowsItsAmount(t *testing.T) {
+	r := workflowRouter()
+	date := time.Date(2093, 5, 1, 0, 0, 0, 0, time.UTC)
+	seed(t, &dto.Orders{Id: "974/KMA/93", Date: date})
+	dp := int64(500)
+	seed(t, &dto.Invoice{Id: "974/DP/93", OrderId: "974/KMA/93", Type: "dp", Total: 1000, DownPayment: &dp, Remaining: 500, ArReceivable: 500, Tanggal: date, Status: "unpaid"})
+	w := callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"new_headers": [{"id": "93/BK/KMA/93", "date": "2093-05-10"}], "item_create": [{"header_id": "93/BK/KMA/93", "description": "DP", "price": 500, "invoice_id": "974/DP/93"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("paying the DP: %d %s", w.Code, w.Body.String())
+	}
+	if inv := invoiceRow(t, "974/DP/93"); inv.Status != "paid" {
+		t.Fatalf("not paid by its line: %s", inv.Status)
+	}
+	if w := callOn(t, r, http.MethodPatch, "/invoice/974%2FDP%2F93", `{"down_payment": 600, "remaining": 400, "ar_receivable": 400}`); w.Code != http.StatusOK {
+		t.Fatalf("raising the DP: %d %s", w.Code, w.Body.String())
+	}
+	if inv := invoiceRow(t, "974/DP/93"); inv.Status != "unpaid" || inv.PaidDate != nil {
+		t.Fatalf("raised past its line, still %s %v", inv.Status, inv.PaidDate)
+	}
+	if w := callOn(t, r, http.MethodPatch, "/invoice/974%2FDP%2F93", `{"down_payment": 500, "remaining": 500, "ar_receivable": 500}`); w.Code != http.StatusOK {
+		t.Fatalf("lowering the DP: %d %s", w.Code, w.Body.String())
+	}
+	if inv := invoiceRow(t, "974/DP/93"); inv.Status != "paid" || inv.PaidDate == nil || inv.PaidDate.Format("2006-01-02") != "2093-05-10" {
+		t.Fatalf("covered again, but %s %v", inv.Status, inv.PaidDate)
+	}
+}
+
+// A DP's new percentage reaches its Pelunasan (it kept asking for what was
+// left after the old DP, so a line paying the new amount left it unpaid),
+// and a discount saved on one of the pair is the other's too.
+func TestPelunasanFollowsItsDP(t *testing.T) {
+	r := workflowRouter()
+	date := time.Date(2093, 6, 1, 0, 0, 0, 0, time.UTC)
+	seed(t, &dto.Orders{Id: "975/KMA/93", Date: date})
+	size := "M"
+	seed(t, &dto.Items{OrderId: "975/KMA/93", ItemName: "KAOS", Size: &size, Amount: 10, Price: 100, SubTotal: 1000})
+	dp := int64(500)
+	seed(t, &dto.Invoice{Id: "975/DP/93", OrderId: "975/KMA/93", Type: "dp", Total: 1000, DownPayment: &dp, Remaining: 500, ArReceivable: 500, Tanggal: date, Status: "unpaid"})
+	seed(t, &dto.Invoice{Id: "975/PL/93", OrderId: "975/KMA/93", Type: "pelunasan", Total: 1000, DownPayment: &dp, Remaining: 500, ArReceivable: 500, Tanggal: date, Status: "unpaid"})
+
+	if w := callOn(t, r, http.MethodPatch, "/invoice/975%2FDP%2F93", `{"down_payment": 600, "remaining": 400, "ar_receivable": 400}`); w.Code != http.StatusOK {
+		t.Fatalf("DP to 60%%: %d %s", w.Code, w.Body.String())
+	}
+	if pl := invoiceRow(t, "975/PL/93"); pl.DownPayment == nil || *pl.DownPayment != 600 || pl.ArReceivable != 400 {
+		t.Fatalf("Pelunasan after the DP changed: dp %v, ar %d", pl.DownPayment, pl.ArReceivable)
+	}
+	w := callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"new_headers": [{"id": "94/BK/KMA/93", "date": "2093-06-10"}], "item_create": [{"header_id": "94/BK/KMA/93", "description": "PELUNASAN", "price": 400, "invoice_id": "975/PL/93"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("paying the Pelunasan: %d %s", w.Code, w.Body.String())
+	}
+	if pl := invoiceRow(t, "975/PL/93"); pl.Status != "paid" {
+		t.Fatalf("a line for what's left didn't pay it: %s", pl.Status)
+	}
+
+	if w := callOn(t, r, http.MethodPatch, "/invoice/975%2FDP%2F93", `{"discount": 100}`); w.Code != http.StatusOK {
+		t.Fatalf("a discount on the DP: %d %s", w.Code, w.Body.String())
+	}
+	pl := invoiceRow(t, "975/PL/93")
+	if pl.Discount == nil || *pl.Discount != 100 || pl.ArReceivable != 300 {
+		t.Fatalf("Pelunasan after the DP's discount: discount %v, ar %d", pl.Discount, pl.ArReceivable)
+	}
+	// Now asking 300 with 400 of lines: still paid.
+	if pl.Status != "paid" {
+		t.Fatalf("over-covered, but %s", pl.Status)
+	}
+}
