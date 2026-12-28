@@ -41,8 +41,9 @@ Twenty-four entities, each with its own handler file in `internal/handler/`:
 
 - **Orders → Items → Invoice** — an order carries line items and gets
   invoiced (dp/pelunasan split, tracked via `Invoice.Type`).
-- **Delivery → DeliveryItem** — what actually shipped, separate from
-  what was ordered.
+- **Delivery → DeliveryItem** — what's on a DO or Surat Jalan, separate
+  from what was ordered. Whether it has arrived is the order's
+  `delivered_at`.
 - **Quotation → QuotationItem** — a price offer to a client before there's an
   order, and which order it became (`order_id`).
 - **DeliveryPhoto** — photos of a delivery's signed DO or Surat Jalan.
@@ -156,6 +157,21 @@ so a partial update never zeroes out the rest of the row.
   `{"deadline": null}` clears it. Start-up's AutoMigrate adds the column;
   nothing else in the table changes. Changes to it are in the order's
   history like any other field.
+- When an order was delivered: `orders.delivered_at`, a date or `null`
+  (not yet). Staff set it: `PATCH /order/:id` with `{"delivered_at": "…"}`
+  marks it, another date moves it and `null` takes it off. Making a DO or
+  Surat Jalan never sets it. A cancelled order answers `409`. Changes to it
+  are in the order's history. The first start-up with this version adds the
+  column and, in the same transaction, marks the orders that counted as
+  delivered under the old rule (every piece on a DO, none dated ahead) with
+  their last DO's date; it runs once (`addDeliveredAt` in
+  `internal/database/automigrate.go`, tested in `TestOldOrdersKeepDelivered`
+  and `TestOrderDelivered`).
+- The day on a DO or Surat Jalan: `PATCH /delivery/:id` with `{"date": "…"}`
+  moves it, as often as needed, each change in the delivery's history. It
+  can't be emptied (`null`) or fall outside 2000-2100, which answers `400`
+  and saves nothing; the same for a new delivery's date. It never touches
+  the order's `delivered_at` (tested in `TestDeliveryDayMoves`).
 - An order with its items in one go: `POST /api/v1/order` also takes an
   optional `items` list, `[{"item_name", "size", "amount", "price"}]`, up to
   500 lines ("Order again" in the frontend sends it). The order and its

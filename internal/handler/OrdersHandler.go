@@ -220,6 +220,11 @@ func UpdateOrders(c *gin.Context) {
 	if _, ok := raw["deadline"]; ok {
 		updates["deadline"] = body.Deadline
 	}
+	// Marked delivered (or, with null, not delivered after all).
+	_, deliveredSent := raw["delivered_at"]
+	if deliveredSent {
+		updates["delivered_at"] = body.DeliveredAt
+	}
 	if _, ok := raw["work_notes"]; ok {
 		updates["work_notes"] = body.WorkNotes
 	}
@@ -258,6 +263,17 @@ func UpdateOrders(c *gin.Context) {
 				return errChangedElsewhere
 			}
 			return err
+		}
+		// A cancelled order isn't delivered (as in PostDelivery); taking the
+		// mark off one is fine.
+		if deliveredSent && body.DeliveredAt != nil {
+			cancelled := before.CancelledAt != nil
+			if cancelSent {
+				cancelled = body.CancelledAt != nil
+			}
+			if cancelled {
+				return cancelledOrderError{existing.Id}
+			}
 		}
 		res := tx.Model(&dto.Orders{}).Where("id = ?", existing.Id).Updates(updates)
 		if res.Error != nil {

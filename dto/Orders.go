@@ -9,6 +9,10 @@ type Orders struct {
 	Date     time.Time `json:"date" default:""`
 	// The day the client needs it delivered by, if one was agreed (nil = none).
 	Deadline *time.Time `json:"deadline"`
+	// The day it was delivered, set by hand once the goods have arrived (nil =
+	// not yet). Making a DO or Surat Jalan doesn't set it: a DO is written
+	// before anything leaves, and a Surat Jalan can carry only documents.
+	DeliveredAt *time.Time `json:"delivered_at"`
 	// For the workshop's sheet (the SPK): what to watch out for, and which
 	// bordir/sablon designs go on it. No list (NULL) means nobody chose, and
 	// the sheet shows the designs named on the order's Kas Bon lines; an empty

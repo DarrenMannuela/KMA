@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
@@ -21,6 +22,18 @@ func GetDelivery(c *gin.Context) {
 		return
 	}
 	c.JSON(200, deliveries)
+}
+
+const badDeliveryDayMsg = "A delivery needs a real date, between 2000 and 2100"
+
+// refuseDeliveryDay answers 400 for a day no delivery can have: none at all
+// (null, which would be stored as the year 1), or a half-typed year ("0026").
+func refuseDeliveryDay(c *gin.Context, day time.Time) bool {
+	if y := day.Year(); y >= 2000 && y <= 2100 {
+		return false
+	}
+	c.JSON(http.StatusBadRequest, gin.H{"error": badDeliveryDayMsg})
+	return true
 }
 
 func GetDeliveryByID(c *gin.Context) {
@@ -46,6 +59,9 @@ func PostDelivery(c *gin.Context) {
 	}
 
 	if refuseDocID(c, &newDeliveries.Id) {
+		return
+	}
+	if !newDeliveries.Date.IsZero() && refuseDeliveryDay(c, newDeliveries.Date) {
 		return
 	}
 
@@ -149,7 +165,12 @@ func UpdateDelivery(c *gin.Context) {
 	if _, ok := raw["contact_person"]; ok {
 		updates["contact_person"] = body.ContactPerson
 	}
+	// The day it goes out can move, but not be emptied: the printed DO or SJ
+	// always carries one.
 	if _, ok := raw["date"]; ok {
+		if refuseDeliveryDay(c, body.Date) {
+			return
+		}
 		updates["date"] = body.Date
 	}
 	if _, ok := raw["order_id"]; ok {
