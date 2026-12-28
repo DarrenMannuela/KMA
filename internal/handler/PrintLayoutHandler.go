@@ -12,7 +12,7 @@ import (
 )
 
 // The documents that have a layout.
-var printDocTypes = map[string]bool{"invoice": true, "kwitansi": true, "sj": true, "do": true}
+var printDocTypes = map[string]bool{"invoice": true, "kwitansi": true, "sj": true, "do": true, "spk": true, "sph": true}
 
 // A layout is a handful of numbers and names; anything bigger isn't one.
 const maxPrintLayoutBytes = 8 << 10

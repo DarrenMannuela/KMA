@@ -103,6 +103,9 @@ func AutoMigrate() error {
 	if err != nil {
 		return err
 	}
+	if err := db.AutoMigrate(&dto.DeliveryPhoto{}, &dto.Quotation{}, &dto.QuotationItem{}); err != nil {
+		return err
+	}
 	if err := db.AutoMigrate(&dto.Budget{}, &dto.RecurringCost{}, &dto.DeletedRecord{}, &dto.PrintLayout{}, &dto.InvoiceSheet{}, &dto.ChangeLog{}); err != nil {
 		return err
 	}

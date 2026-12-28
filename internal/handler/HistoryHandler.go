@@ -25,7 +25,8 @@ import (
 //
 // Actions: created, updated, renamed, cancelled, reactivated, deleted,
 // restored; line_added, line_changed, line_removed, line_restored (an
-// order's items, a delivery's lines; Subject names the line); formatted
+// order's items, a delivery's lines; Subject names the line); photo_added,
+// photo_removed, photo_restored (a delivery's photos); formatted
 // (an invoice's print-page formatting); recalculated (an invoice's sums
 // following its order's items).
 
@@ -89,7 +90,7 @@ var historyNow = time.Now
 // typing a quantity in three saves isn't three changes.
 const historyMergeWithin = 2 * time.Minute
 
-var mergeableActions = map[string]bool{"updated": true, "line_changed": true, "formatted": true, "recalculated": true}
+var mergeableActions = map[string]bool{"photo_added": true, "updated": true, "line_changed": true, "formatted": true, "recalculated": true}
 
 // Actions that are about their fields, and say nothing without one.
 var fieldActions = map[string]bool{"updated": true, "line_changed": true, "recalculated": true}

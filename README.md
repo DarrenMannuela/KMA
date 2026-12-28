@@ -37,12 +37,15 @@ database), `uploads/` (client-item photos), `backups/`, and `.env`.
 
 ## Data model
 
-Twenty-one entities, each with its own handler file in `internal/handler/`:
+Twenty-four entities, each with its own handler file in `internal/handler/`:
 
 - **Orders → Items → Invoice** — an order carries line items and gets
   invoiced (dp/pelunasan split, tracked via `Invoice.Type`).
 - **Delivery → DeliveryItem** — what actually shipped, separate from
   what was ordered.
+- **Quotation → QuotationItem** — a price offer to a client before there's an
+  order, and which order it became (`order_id`).
+- **DeliveryPhoto** — photos of a delivery's signed DO or Surat Jalan.
 - **Client → ClientContact → ClientItem → ClientItemPrice** — each
   client has its own independent item catalogue (no shared master
   price list) with full year-by-year price history per item.
@@ -60,7 +63,7 @@ Twenty-one entities, each with its own handler file in `internal/handler/`:
   (with a current price) and each material's colours, plus its catalogue
   or price-list files (PDF or photos), all cascade-deleted with it.
 - **DeletedRecord** — what a delete of an order, invoice, delivery, delivery
-  line, client or supplier removed, kept 30 days so Undo can put it back (see
+  line, delivery photo, quotation, client or supplier removed, kept 30 days so Undo can put it back (see
   `TrashHandler.go`).
 
 Most `id` columns are client-chosen sequential strings (e.g.
@@ -148,6 +151,43 @@ so a partial update never zeroes out the rest of the row.
   really a PDF/JPG/PNG, a PDF missing its end (cut off while downloading),
   and a photo that won't decode fully are refused with a `400` saying what
   to do.
+- An order's delivery deadline: `orders.deadline`, a date or `null` (most
+  orders have none). `POST /order` and `PATCH /order/:id` take `deadline`;
+  `{"deadline": null}` clears it. Start-up's AutoMigrate adds the column;
+  nothing else in the table changes. Changes to it are in the order's
+  history like any other field.
+- An order with its items in one go: `POST /api/v1/order` also takes an
+  optional `items` list, `[{"item_name", "size", "amount", "price"}]`, up to
+  500 lines ("Order again" in the frontend sends it). The order and its
+  items are saved in one transaction, so a refused line leaves no empty
+  order behind. The same rules as `POST /item` apply; the server works out
+  each `sub_total`, and joins lines with the same name, size and price into
+  one. Without `items` it works as before.
+- An order's work sheet (SPK): `orders.work_notes` (text, up to 5000
+  characters) and `orders.work_designs` (a list of `supplier-design` ids, or
+  `null` for "the ones its Kas Bon lines name", which the frontend works
+  out). `PATCH /order/:id` takes both, and `null` clears either. A design
+  deleted since is simply not shown.
+- `/api/v1/quotation` (`GET`, `GET/PATCH/DELETE /:id`, `POST`) holds price
+  offers: `id`, `client_id` (optional), `company`, `attention`, `date`,
+  `valid_until`, `notes` (the terms), `declined_at`, `order_id` and `items`
+  (`item_name`, `size`, `amount`, `price`, up to 500, always sent and
+  returned in order). In `PATCH`, `items` replaces every line, and with
+  `updated_at` (as it was read) a save over someone else's is a `409`. One
+  that became an order can't be changed (`409`).
+- **A quotation becomes an order** through `POST /order` with
+  `quotation_id`: the order, its items and the link are saved in one
+  transaction, and a quotation that already has an order is a `409`. The
+  order's history says which quotation it came from. Deleting that order
+  clears the link, and Undo puts it back.
+- `/api/v1/delivery-photo`: `GET` lists every photo (`?delivery_id=` for one
+  delivery's), `POST` takes a form with `delivery_id` and `photo` (a real JPG
+  or PNG up to 10MB, checked like the other photos, at most 20 per
+  delivery) and `DELETE /:id` takes one off, with Undo. Files are in
+  `uploads/delivery-photos`, named at random. A deleted photo's file stays
+  while Undo or a deleted delivery could still bring it back; the server
+  removes the ones nothing can show again when it starts
+  (`SweepDeliveryPhotos`), and never one from the last day.
 - Cancelling an order: `PATCH /api/v1/order/:id` with `{"cancelled_at": "<time>", "cancel_reason": "…"}`
   sets `orders.cancelled_at` / `cancel_reason` and, in the same transaction,
   turns the order's `unpaid` invoices to status `cancelled` (paid ones are
@@ -192,12 +232,13 @@ so a partial update never zeroes out the rest of the row.
   no longer exists.
 - `/api/v1/print-layout` holds how each printed document is laid out, one
   for everyone per document: `GET` lists the saved ones, `PUT
-  /print-layout/:type` (`invoice`, `kwitansi`, `sj` or `do`) saves
+  /print-layout/:type` (`invoice`, `kwitansi`, `sj`, `do`, `spk` or
+  `sph`, the quotation) saves
   `{"settings": {...}}` (an object, up to 8KB; the frontend fills in and
   limits each value), and `DELETE /print-layout/:type` goes back to the
   document's built-in layout. Stored in `print_layouts`.
-- Deleting an order, invoice, delivery, delivery line, client or supplier
-  still answers `204`, now with an `X-Restore-Id` header (the frontend's
+- Deleting an order, invoice, delivery, delivery line, delivery photo,
+  quotation, client or supplier still answers `204`, now with an `X-Restore-Id` header (the frontend's
   delete toast offers Undo whenever it's there, so a deleted DO/SJ line now
   gets Undo with no frontend change). `POST /api/v1/trash/:id/restore`
   puts the record back with everything the delete took along (an order's
@@ -790,9 +831,11 @@ the Mac (the iCloud path doesn't exist on the server) and asks for a new
 one.
 
 **The watchdog** checks the app on the server itself every 5 minutes
-(`http://127.0.0.1:8088`, not the Tailscale address), starts any stack
-that doesn't answer, and restarts the Tailscale container when it's
-unhealthy. It leaves everything alone while `setup.sh`, `update-all.sh` or a
+(`http://127.0.0.1:8088`, not the Tailscale address). It starts Docker
+if it isn't running, starts any stack that doesn't answer, and restarts
+the Tailscale container when it's unhealthy, then checks again and says
+whether that worked (once per problem; see Watchdog below). It leaves
+everything alone while `setup.sh`, `update-all.sh`, an `update.sh` or a
 `restore.sh` works: they put a `.kma-maintenance` file next to the three
 folders (ignored after an hour, should one be left behind). To pause it
 by hand: `sudo systemctl stop kma-watchdog.timer` (and `start` to resume).
@@ -929,12 +972,54 @@ the containers back, despite `restart: unless-stopped` being set everywhere.
 Nobody noticed: the app was just unreachable for about 41 hours until it
 came up in unrelated testing.
 
-`watchdog/kma-watchdog.sh` is the fix: a script that checks the frontend,
-backend and auth service are all reachable, and if any isn't, runs
-`docker compose up -d` in that repo and logs it. It's meant to run every 5
-minutes via a macOS LaunchAgent (`watchdog/com.kma.watchdog.plist`), so an
-outage like that self-heals within 5 minutes instead of going unnoticed for
-days.
+`watchdog/kma-watchdog.sh` is the fix. It runs every 5 minutes via a macOS
+LaunchAgent (`watchdog/com.kma.watchdog.plist`), so an outage like that
+self-heals within 5 minutes instead of going unnoticed for days. Each run,
+in order:
+
+1. **Docker Desktop.** If it isn't running, the watchdog opens it and waits
+   up to 3 minutes. The containers then start by themselves.
+2. **The stacks**, asked on this Mac directly (`http://127.0.0.1:8088`).
+   It takes a second look 30 seconds later first, as things answer late
+   just after the Mac wakes. Then:
+   - when the backend or the auth service doesn't answer, it runs
+     `docker compose up -d` in that repo;
+   - when nginx doesn't answer, it runs it in all three, KMA first.
+3. **The address staff use** (`https://kma.corvus-grouper.ts.net`). When
+   KMA answers on the Mac but not there, it's the way in: if Tailscale
+   isn't connected, the watchdog opens it.
+
+**What it tells you.** One notification per problem, sent only after it
+has checked whether its fix worked:
+
+- fixed: "KMA's backend had stopped. Started it again, and it works.";
+- not fixed: "…didn't come back after being started", "Docker Desktop
+  isn't running and didn't start", "…doesn't answer. Is Tailscale
+  connected?";
+- once a problem it couldn't fix is over: "KMA is working again."
+
+The same notification comes again only after an hour.
+
+Docker Desktop starting in the first 15 minutes after the Mac starts is
+expected, so that's logged without a notification. Docker failing to
+start is still notified.
+
+The watchdog leaves everything alone while a `.kma-maintenance` file
+younger than an hour sits in `~/Documents/vscode`. `update.sh` (both
+stacks), `restore.sh`, `setup.sh` and `update-all.sh` make one while they
+work, so a rebuild isn't reported as an outage. The log keeps its last
+2,000 lines once it passes 1 MB.
+
+**Until 25 Dec 2026** it notified "KMA backend was down — restarted it"
+for each stack, every 5 minutes, without checking. When Docker Desktop
+wasn't running (it didn't open by itself after the Mac restarted),
+nothing could restart, yet the notifications kept coming. That accounted
+for nearly all of its 6,000 log entries since October: for example, 40
+minutes of them after the restart at 13:39 on 25 Dec, when the app came
+back only once Docker Desktop was opened at 14:19. Turning on Docker
+Desktop's **Settings → General → Start Docker Desktop when you sign in**
+avoids the wait. Without it, the watchdog now opens Docker Desktop itself
+at sign-in.
 
 **Setup on a given Mac** (this has to be redone per machine — it's local
 background automation, not something `docker compose up` brings with it):
@@ -958,7 +1043,8 @@ launchctl load ~/Library/LaunchAgents/com.kma.watchdog.plist
 
 ```bash
 launchctl list | grep kma           # loaded, and its last exit code (0 = OK)
-cat ~/Library/Logs/kma-watchdog.log      # only has entries when it actually fixed something
+cat ~/Library/Logs/kma-watchdog.log      # only has entries when something was wrong
+cat ~/Library/Logs/kma-watchdog.state    # the last problem it notified about, if any
 cat ~/Library/Logs/kma-watchdog.err.log  # should be empty
 ```
 
@@ -972,7 +1058,10 @@ launchctl kickstart -k gui/$(id -u)/com.kma.watchdog
 
 **On a server of its own**, `server/kma-watchdog.sh` does the same job
 as a systemd timer, and `setup.sh` installs it (see "Running on a server
-of its own"). After a move the Mac's LaunchAgent has to go, or it would
+of its own"). It checks the same way and says what happened in the
+journal (`journalctl -u kma-watchdog`). Its message on a phone
+(`KMA_ALERT_URL`) also comes once per problem. When Docker isn't
+running, it starts it with `systemctl start docker`. After a move the Mac's LaunchAgent has to go, or it would
 start the Mac's old copy again whenever the address doesn't answer:
 `export.sh --final` unloads it with `-w`, so it stays off after a restart
 too. Keep the file: going back loads it again. On the server,
@@ -982,7 +1071,9 @@ too. Keep the file: going back loads it again. On the server,
 
 Client-item photos are saved to `uploads/client-items/` in this folder
 (mounted into the backend at `/app/uploads`), and backed up with the
-database. Until October 2026 they were saved inside the backend
+database. So are the bordir and sablon designs (`supplier-designs/`), the
+suppliers' files (`supplier-documents/`) and the photos of signed deliveries
+(`delivery-photos/`). Until October 2026 they were saved inside the backend
 container only, where any rebuild would have deleted them.
 
 ## On a phone

@@ -34,6 +34,9 @@ type orderSnapshot struct {
 	OperationLinks  []uint             `json:"operation_links"`
 	BuktiKasLinks   []uint             `json:"bukti_kas_links,omitempty"` // Bukti Kas lines the delete unlinked
 	PaidBy          []paidLink         `json:"paid_by,omitempty"`         // Bukti Kas lines that paid its invoices
+
+	DeliveryPhotos []dto.DeliveryPhoto `json:"delivery_photos,omitempty"` // of its deliveries; the files stay on disk
+	QuotationLinks []string            `json:"quotation_links,omitempty"` // the quotation it came from, waiting again meanwhile
 }
 
 type invoiceSnapshot struct {
@@ -107,6 +110,8 @@ func sheetsOf(tx *gorm.DB, ids []string) ([]savedSheet, error) {
 type deliverySnapshot struct {
 	Delivery dto.Delivery       `json:"delivery"`
 	Items    []dto.DeliveryItem `json:"items"`
+
+	Photos []dto.DeliveryPhoto `json:"photos,omitempty"` // the files stay on disk
 }
 
 // An order or delivery that pointed at the deleted client (SET NULL on delete).
@@ -122,6 +127,7 @@ type clientSnapshot struct {
 	Prices     []dto.ClientItemPrice `json:"prices"`
 	Orders     []clientLink          `json:"orders"`
 	Deliveries []clientLink          `json:"deliveries"`
+	Quotations []string              `json:"quotations,omitempty"`
 }
 
 type supplierSnapshot struct {
@@ -182,11 +188,17 @@ func snapshotOrder(tx *gorm.DB, id string) (orderSnapshot, error) {
 		if err := tx.Where("delivery_id IN ?", ids).Find(&s.DeliveryItems).Error; err != nil {
 			return s, err
 		}
+		if err := tx.Where("delivery_id IN ?", ids).Find(&s.DeliveryPhotos).Error; err != nil {
+			return s, err
+		}
 	}
 	if err := tx.Model(&dto.ProductionItem{}).Where("order_id = ?", id).Pluck("id", &s.ProductionLinks).Error; err != nil {
 		return s, err
 	}
 	if err := tx.Model(&dto.OperationItem{}).Where("order_id = ?", id).Pluck("id", &s.OperationLinks).Error; err != nil {
+		return s, err
+	}
+	if err := tx.Model(&dto.Quotation{}).Where("order_id = ?", id).Pluck("id", &s.QuotationLinks).Error; err != nil {
 		return s, err
 	}
 	err := tx.Model(&dto.BuktiKasItem{}).Where("order_id = ?", id).Pluck("id", &s.BuktiKasLinks).Error
@@ -231,7 +243,10 @@ func snapshotDelivery(tx *gorm.DB, id string) (deliverySnapshot, error) {
 	if err := tx.Where("id = ?", id).First(&s.Delivery).Error; err != nil {
 		return s, err
 	}
-	err := tx.Where("delivery_id = ?", id).Find(&s.Items).Error
+	if err := tx.Where("delivery_id = ?", id).Find(&s.Items).Error; err != nil {
+		return s, err
+	}
+	err := tx.Where("delivery_id = ?", id).Find(&s.Photos).Error
 	return s, err
 }
 
@@ -269,7 +284,8 @@ func snapshotClient(tx *gorm.DB, id string) (clientSnapshot, error) {
 	for _, d := range deliveries {
 		s.Deliveries = append(s.Deliveries, clientLink{Id: d.Id, ContactId: d.ClientContactId})
 	}
-	return s, nil
+	err := tx.Model(&dto.Quotation{}).Where("client_id = ?", id).Pluck("id", &s.Quotations).Error
+	return s, err
 }
 
 func snapshotSupplier(tx *gorm.DB, id string) (supplierSnapshot, error) {
@@ -345,7 +361,7 @@ func deleteWithTrash(c *gin.Context, kind, id, notFound string, remove func(tx *
 
 // recordDelete writes a delete to the history of what it belongs to: an
 // order, invoice or delivery's own, or a delivery line's delivery. (Clients
-// and suppliers have no history.)
+// suppliers and quotations have no history.)
 func recordDelete(tx *gorm.DB, snap any) error {
 	switch s := snap.(type) {
 	case orderSnapshot:
@@ -357,6 +373,8 @@ func recordDelete(tx *gorm.DB, snap any) error {
 	case dto.DeliveryItem:
 		return record(tx, change{kind: "delivery", recordId: s.DeliveryId, orderId: deliveryOrderPtr(tx, s.DeliveryId), action: "line_removed",
 			subject: lineLabel(s.ItemName, s.Size), changes: valuesOf(s, false, "amount", "box_number")})
+	case dto.DeliveryPhoto:
+		return record(tx, change{kind: "delivery", recordId: s.DeliveryId, orderId: deliveryOrderPtr(tx, s.DeliveryId), action: "photo_removed"})
 	}
 	return nil
 }
@@ -381,6 +399,12 @@ func recordRestore(tx *gorm.DB, rec dto.DeletedRecord) error {
 		}
 		return record(tx, change{kind: "delivery", recordId: line.DeliveryId, orderId: deliveryOrderPtr(tx, line.DeliveryId), action: "line_restored",
 			subject: lineLabel(line.ItemName, line.Size), changes: valuesOf(line, true, "amount", "box_number")})
+	case "delivery_photo":
+		var photo dto.DeliveryPhoto
+		if err := json.Unmarshal([]byte(rec.Payload), &photo); err != nil {
+			return err
+		}
+		return record(tx, change{kind: "delivery", recordId: photo.DeliveryId, orderId: deliveryOrderPtr(tx, photo.DeliveryId), action: "photo_restored"})
 	}
 	return nil
 }
@@ -458,6 +482,7 @@ func restoreOrder(tx *gorm.DB, s orderSnapshot) error {
 		func() error { return putSheets(tx, s.InvoiceSheets) },
 		func() error { return insert(tx, s.Deliveries) },
 		func() error { return insert(tx, s.DeliveryItems) },
+		func() error { return insert(tx, s.DeliveryPhotos) },
 	} {
 		if err := step(); err != nil {
 			return err
@@ -476,6 +501,13 @@ func restoreOrder(tx *gorm.DB, s orderSnapshot) error {
 	}
 	if len(s.BuktiKasLinks) > 0 {
 		if err := tx.Model(&dto.BuktiKasItem{}).Where("id IN ? AND order_id IS NULL", s.BuktiKasLinks).Update("order_id", s.Order.Id).Error; err != nil {
+			return err
+		}
+	}
+	// Its quotation too, unless that became another order meanwhile.
+	if len(s.QuotationLinks) > 0 {
+		if err := tx.Model(&dto.Quotation{}).Where("id IN ? AND order_id IS NULL", s.QuotationLinks).
+			Updates(map[string]any{"order_id": s.Order.Id, "declined_at": nil}).Error; err != nil {
 			return err
 		}
 	}
@@ -555,6 +587,9 @@ func restoreDelivery(tx *gorm.DB, s deliverySnapshot) error {
 	if err := insert(tx, s.Items); err != nil {
 		return err
 	}
+	if err := insert(tx, s.Photos); err != nil {
+		return err
+	}
 	return refuseOverShipping(tx, before)
 }
 
@@ -608,7 +643,10 @@ func restoreClient(tx *gorm.DB, s clientSnapshot) error {
 			}
 		}
 	}
-	return nil
+	if len(s.Quotations) == 0 {
+		return nil
+	}
+	return tx.Model(&dto.Quotation{}).Where("id IN ? AND client_id IS NULL", s.Quotations).Update("client_id", s.Client.Id).Error
 }
 
 func restoreSupplier(tx *gorm.DB, s supplierSnapshot) error {
@@ -660,6 +698,18 @@ func restoreRecord(tx *gorm.DB, rec dto.DeletedRecord) error {
 			return err
 		}
 		return restoreDeliveryItem(tx, line)
+	case "delivery_photo":
+		var photo dto.DeliveryPhoto
+		if err := unmarshal(&photo); err != nil {
+			return err
+		}
+		return restoreDeliveryPhoto(tx, photo)
+	case "quotation":
+		var q dto.Quotation
+		if err := unmarshal(&q); err != nil {
+			return err
+		}
+		return restoreQuotation(tx, q)
 	case "client":
 		var s clientSnapshot
 		if err := unmarshal(&s); err != nil {

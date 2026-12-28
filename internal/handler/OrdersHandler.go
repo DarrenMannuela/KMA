@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
@@ -49,6 +50,22 @@ func PostOrders(c *gin.Context) {
 		return
 	}
 
+	// A repeat order, or one from a quotation, arrives with its items, saved
+	// with it or not at all.
+	var with struct {
+		Items       []dto.Items `json:"items"`
+		QuotationId string      `json:"quotation_id"`
+	}
+	if err := c.ShouldBindBodyWithJSON(&with); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
+		return
+	}
+	lines, msg := newOrderLines(newOrder.Id, with.Items)
+	if msg = firstError(msg, workSheetError(newOrder)); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+		return
+	}
+
 	// Precheck: two clients suggesting the same next number get a 409, not a 500.
 	var conflict dto.Orders
 	if err := db.Where("id = ?", newOrder.Id).First(&conflict).Error; err == nil {
@@ -60,8 +77,26 @@ func PostOrders(c *gin.Context) {
 		if err := tx.Create(&newOrder).Error; err != nil {
 			return err
 		}
-		return record(tx, change{kind: "order", recordId: newOrder.Id, orderId: strPtr(newOrder.Id), action: "created"})
+		if len(lines) > 0 {
+			if err := tx.Omit("Orders").Create(&lines).Error; err != nil {
+				return err
+			}
+		}
+		ch := change{kind: "order", recordId: newOrder.Id, orderId: strPtr(newOrder.Id), action: "created"}
+		if with.QuotationId != "" {
+			if err := takeQuotation(tx, with.QuotationId, newOrder.Id); err != nil {
+				return err
+			}
+			from, _ := json.Marshal(with.QuotationId)
+			ch.changes = []fieldChange{{Field: "quotation", From: json.RawMessage("null"), To: from}}
+		}
+		return record(tx, ch)
 	})
+	var refused batchError
+	if errors.As(err, &refused) {
+		c.JSON(refused.status, gin.H{"error": refused.msg})
+		return
+	}
 	if err != nil {
 		// Two requests can both pass the precheck; the primary key then lets
 		// only one in.
@@ -69,6 +104,56 @@ func PostOrders(c *gin.Context) {
 		return
 	}
 	c.JSON(201, newOrder)
+}
+
+// workSheetError checks what an order's work sheet (SPK) holds.
+func workSheetError(o dto.Orders) string {
+	if len(o.WorkDesigns) > 50 {
+		return "Too many designs for one work sheet"
+	}
+	return notesError(o.WorkNotes)
+}
+
+// maxNewOrderLines is far past any real order; it only stops a runaway
+// request.
+const maxNewOrderLines = 500
+
+// newOrderLines readies the items a new order arrives with: checked like
+// PostItems checks one, sub_total worked out here, and the same item, size
+// and price sent twice joined into one line (the table keeps them unique).
+// msg says what's wrong, or is empty.
+func newOrderLines(orderId string, sent []dto.Items) (lines []dto.Items, msg string) {
+	if len(sent) > maxNewOrderLines {
+		return nil, "Too many items for one order"
+	}
+	type key struct {
+		name, size string
+		price      int64
+	}
+	at := map[key]int{}
+	for _, it := range sent {
+		name := strings.TrimSpace(it.ItemName)
+		if name == "" {
+			return nil, "An item needs a name"
+		}
+		size := ""
+		if it.Size != nil {
+			size = *it.Size
+		}
+		k := key{name, size, it.Price}
+		i, seen := at[k]
+		if !seen {
+			i = len(lines)
+			at[k] = i
+			lines = append(lines, dto.Items{OrderId: orderId, ItemName: name, Size: strPtr(size), Price: it.Price})
+		}
+		if m := firstError(qtyError(it.Amount), priceError(it.Price), qtyError(lines[i].Amount+it.Amount)); m != "" {
+			return nil, m
+		}
+		lines[i].Amount += it.Amount
+		lines[i].SubTotal = int64(lines[i].Amount) * lines[i].Price
+	}
+	return lines, ""
 }
 
 func UpdateOrders(c *gin.Context) {
@@ -93,6 +178,11 @@ func UpdateOrders(c *gin.Context) {
 	var body dto.Orders
 	if err := c.ShouldBindBodyWithJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
+		return
+	}
+
+	if msg := workSheetError(body); msg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
 
@@ -125,6 +215,16 @@ func UpdateOrders(c *gin.Context) {
 	}
 	if _, ok := raw["date"]; ok {
 		updates["date"] = body.Date
+	}
+	// null takes the deadline off again.
+	if _, ok := raw["deadline"]; ok {
+		updates["deadline"] = body.Deadline
+	}
+	if _, ok := raw["work_notes"]; ok {
+		updates["work_notes"] = body.WorkNotes
+	}
+	if _, ok := raw["work_designs"]; ok {
+		updates["work_designs"] = body.WorkDesigns
 	}
 	if _, ok := raw["client_id"]; ok {
 		updates["client_id"] = body.ClientId
@@ -271,7 +371,35 @@ func recordOrderEdit(tx *gorm.DB, before dto.Orders, newId string, updates map[s
 		}
 	}
 	return record(tx, change{kind: "order", recordId: newId, orderId: strPtr(newId), action: "updated",
-		changes: namedClients(tx, changedFields(before, after, cols...))})
+		changes: namedDesigns(tx, namedClients(tx, changedFields(before, after, cols...)))})
+}
+
+// namedDesigns shows the work sheet's designs by name rather than number.
+func namedDesigns(tx *gorm.DB, changes []fieldChange) []fieldChange {
+	names := func(raw json.RawMessage) json.RawMessage {
+		var ids []uint64
+		if json.Unmarshal(raw, &ids) != nil || len(ids) == 0 {
+			return json.RawMessage("null")
+		}
+		var found []string
+		if err := tx.Model(&dto.SupplierDesign{}).Where("id IN ?", ids).Order("name").Pluck("name", &found).Error; err != nil || len(found) == 0 {
+			return json.RawMessage("null")
+		}
+		b, _ := json.Marshal(strings.Join(found, ", "))
+		return b
+	}
+	out := changes[:0]
+	for _, f := range changes {
+		if f.Field == "work_designs" {
+			f.From, f.To = names(f.From), names(f.To)
+			// "Nobody chose" to "none on purpose" reads the same.
+			if string(f.From) == string(f.To) {
+				continue
+			}
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // DeleteOrders removes an order with its items, invoices and deliveries; its

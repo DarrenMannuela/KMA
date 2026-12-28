@@ -34,6 +34,8 @@ func main() {
 	handler.Optimize(true)
 	stopOptimizing := make(chan struct{})
 	go handler.KeepOptimized(stopOptimizing)
+	// Photos of deliveries deleted too long ago to put back.
+	go handler.SweepDeliveryPhotos()
 
 	r := gin.Default()
 	// The largest thing anyone sends is a 20MB catalogue PDF (nginx allows
@@ -114,6 +116,20 @@ func main() {
 		v1.PATCH("/delivery/*id", handler.UpdateDelivery)
 		v1.DELETE("/delivery/*id", handler.DeleteDelivery)
 
+		// Photos of a delivery: the signed DO or Surat Jalan (see
+		// DeliveryPhotoHandler.go).
+		v1.GET("/delivery-photo", handler.GetDeliveryPhotos)
+		v1.POST("/delivery-photo", handler.UploadDeliveryPhoto)
+		v1.DELETE("/delivery-photo/:id", handler.DeleteDeliveryPhoto)
+
+		// Quotations (Surat Penawaran Harga). One becomes an order through
+		// POST /order with its quotation_id.
+		v1.GET("/quotation", handler.GetQuotations)
+		v1.GET("/quotation/*id", handler.GetQuotationByID)
+		v1.POST("/quotation", handler.PostQuotation)
+		v1.PATCH("/quotation/*id", handler.UpdateQuotation)
+		v1.DELETE("/quotation/*id", handler.DeleteQuotation)
+
 		// Supplier Entry
 		v1.GET("/supplier", handler.GetSupplier)
 		v1.POST("/supplier", handler.PostSupplier)
@@ -157,7 +173,7 @@ func main() {
 		// The live-updates stream (internal/live) is registered below the
 		// group: it needs the session check but not ETag, which holds a GET's
 		// answer until it's finished, and this one never is.
-		// Print layouts: one per document (invoice, kwitansi, sj, do), shared by everyone.
+		// Print layouts: one per document (invoice, kwitansi, sj, do, spk, sph), shared by everyone.
 		v1.GET("/print-layout", handler.GetPrintLayouts)
 		v1.PUT("/print-layout/:type", handler.PutPrintLayout)
 		v1.DELETE("/print-layout/:type", handler.DeletePrintLayout)
