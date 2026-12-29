@@ -71,15 +71,25 @@ func paidLinksOf(tx *gorm.DB, invoiceIds []string) ([]paidLink, error) {
 }
 
 // relinkPaid points the lines back at their invoices — only lines still
-// unlinked (one linked elsewhere since keeps that link) — then sets each
-// invoice paid or unpaid from what links it now.
+// unlinked and on no order or the invoice's (one linked or moved elsewhere
+// since keeps that) — then sets each invoice paid or unpaid from what links
+// it now.
 func relinkPaid(tx *gorm.DB, links []paidLink) error {
 	if len(links) == 0 {
 		return nil
 	}
 	touched := map[string]bool{}
 	for _, l := range links {
-		if err := tx.Model(&dto.BuktiKasItem{}).Where("id = ? AND invoice_id IS NULL", l.Line).Update("invoice_id", l.InvoiceId).Error; err != nil {
+		var orderIds []string
+		if err := tx.Model(&dto.Invoice{}).Where("id = ?", l.InvoiceId).Pluck("order_id", &orderIds).Error; err != nil {
+			return err
+		}
+		if len(orderIds) == 0 {
+			continue
+		}
+		// A line's order is its invoice's (checkInvoiceLink).
+		if err := tx.Model(&dto.BuktiKasItem{}).Where("id = ? AND invoice_id IS NULL AND (order_id IS NULL OR order_id = ?)", l.Line, orderIds[0]).
+			Updates(map[string]any{"invoice_id": l.InvoiceId, "order_id": orderIds[0]}).Error; err != nil {
 			return err
 		}
 		touched[l.InvoiceId] = true
@@ -534,6 +544,19 @@ func restoreInvoice(tx *gorm.DB, s invoiceSnapshot) error {
 			return restoreConflict{be.msg}
 		}
 		return err
+	}
+	// It follows its order as it is now: cancelled since, an unpaid one is
+	// cancelled with it; reactivated since, a cancelled one is unpaid again
+	// (as UpdateOrders does to the order's invoices).
+	cancelled, err := orderCancelled(tx, s.Invoice.OrderId)
+	if err != nil {
+		return err
+	}
+	switch {
+	case cancelled && s.Invoice.Status == "unpaid":
+		s.Invoice.Status = "cancelled"
+	case !cancelled && s.Invoice.Status == "cancelled":
+		s.Invoice.Status = "unpaid"
 	}
 	if err := insert(tx, []dto.Invoice{s.Invoice}); err != nil {
 		return err

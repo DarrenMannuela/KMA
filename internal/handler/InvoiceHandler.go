@@ -43,7 +43,10 @@ func PostInvoice(c *gin.Context) {
 	if refuseDocID(c, &newInvoice.Id) {
 		return
 	}
-	if msg := firstError(invoiceTypeError(newInvoice.Type), invoiceMoneyError(newInvoice.DownPayment, newInvoice.Discount)); msg != "" {
+	if newInvoice.Status == "" {
+		newInvoice.Status = "unpaid"
+	}
+	if msg := firstError(invoiceTypeError(newInvoice.Type), invoiceStatusError(newInvoice.Status), invoiceMoneyError(newInvoice.DownPayment, newInvoice.Discount)); msg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
 		return
 	}
@@ -249,6 +252,9 @@ func UpdateInvoice(c *gin.Context) {
 			}
 		}
 		if statusSent && body.Status != cur.Status {
+			if msg := invoiceStatusError(body.Status); msg != "" {
+				return badBatch("%s", msg)
+			}
 			// A cancelled order's invoices follow it; reactivating the
 			// order is what makes them payable again.
 			if err := refuseIfCancelled(tx, orderId); err != nil {
@@ -300,6 +306,14 @@ func UpdateInvoice(c *gin.Context) {
 			}
 			// Bukti Kas lines paying it point at the new number too.
 			if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", cur.Id).Update("invoice_id", newId).Error; err != nil {
+				return err
+			}
+		}
+		// Moved to another order, it takes the lines paying it along: a
+		// line's order is its invoice's (checkInvoiceLink), so the cash
+		// counts for the order it now pays.
+		if orderId != cur.OrderId {
+			if err := tx.Model(&dto.BuktiKasItem{}).Where("invoice_id = ?", newId).Update("order_id", orderId).Error; err != nil {
 				return err
 			}
 		}

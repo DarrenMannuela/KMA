@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -49,19 +50,32 @@ func PostClient(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": clientNameMissing})
 		return
 	}
-	if taken, err := clientNameTaken(db, newClient.ClientName, 0); err != nil {
-		dbError(c, err)
-		return
-	} else if taken {
-		c.JSON(http.StatusConflict, gin.H{"error": "This client already exists"})
+	// The name check and the insert share one transaction (it holds the
+	// write lock from its start): two people adding the same client at
+	// once are taken one after the other, and the second sees the first.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if taken, err := clientNameTaken(tx, newClient.ClientName, 0); err != nil || taken {
+			if err != nil {
+				return err
+			}
+			return errClientExists
+		}
+		return tx.Create(&newClient).Error
+	})
+	if errors.As(err, new(batchError)) {
+		answerTxError(c, err)
 		return
 	}
-	if result := db.Create(&newClient); result.Error != nil {
-		createError(c, result.Error, "This client already exists")
+	if err != nil {
+		createError(c, err, clientExistsMsg)
 		return
 	}
 	c.JSON(201, newClient)
 }
+
+const clientExistsMsg = "This client already exists"
+
+var errClientExists = batchError{http.StatusConflict, clientExistsMsg}
 
 // clientNameMissing: a name of only spaces was saved as a client with no
 // name, a blank row nobody could pick on an order.
@@ -123,17 +137,11 @@ func UpdateClient(c *gin.Context) {
 	}
 
 	updates := map[string]interface{}{}
-	if _, ok := raw["client_name"]; ok {
+	_, nameSent := raw["client_name"]
+	if nameSent {
 		name := tidyName(body.ClientName)
 		if name == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": clientNameMissing})
-			return
-		}
-		if taken, err := clientNameTaken(db, name, existing.Id); err != nil {
-			dbError(c, err)
-			return
-		} else if taken {
-			c.JSON(http.StatusConflict, gin.H{"error": "This client already exists"})
 			return
 		}
 		updates["client_name"] = name
@@ -146,18 +154,33 @@ func UpdateClient(c *gin.Context) {
 	}
 
 	if len(updates) > 0 {
-		res := db.Model(&dto.Client{}).Where("id = ?", existing.Id).Updates(updates)
-		if isUniqueViolation(res.Error) {
-			c.JSON(http.StatusConflict, gin.H{"error": "This client already exists"})
+		// The name check is in the transaction that saves it, as on a new
+		// client: two renames to one name at once can't both get in.
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if nameSent {
+				if taken, err := clientNameTaken(tx, updates["client_name"].(string), existing.Id); err != nil || taken {
+					if err != nil {
+						return err
+					}
+					return errClientExists
+				}
+			}
+			res := tx.Model(&dto.Client{}).Where("id = ?", existing.Id).Updates(updates)
+			if res.Error != nil {
+				return res.Error
+			}
+			// Deleted by someone else since it was read.
+			if res.RowsAffected == 0 {
+				return errChangedElsewhere
+			}
+			return nil
+		})
+		if isUniqueViolation(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": clientExistsMsg})
 			return
 		}
-		if res.Error != nil {
-			dbError(c, res.Error)
-			return
-		}
-		// Deleted by someone else since it was read.
-		if res.RowsAffected == 0 {
-			c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
+		if err != nil {
+			answerTxError(c, err)
 			return
 		}
 	}

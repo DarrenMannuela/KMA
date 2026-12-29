@@ -355,19 +355,3 @@ func recordItemEdit(tx *gorm.DB, before dto.Items) error {
 	return record(tx, change{kind: "order", recordId: after.OrderId, orderId: strPtr(after.OrderId), action: "line_changed",
 		subject: label, changes: changedFields(before, after, "item_name", "size", "amount", "price")})
 }
-
-// itemRefused answers 409 when an item's order is cancelled (a cancelled
-// order takes no item changes), and reports whether it did.
-func itemRefused(c *gin.Context, db *gorm.DB, orderIds ...string) bool {
-	err := refuseIfCancelled(db, orderIds...)
-	if err == nil {
-		return false
-	}
-	var ce cancelledOrderError
-	if errors.As(err, &ce) {
-		c.JSON(http.StatusConflict, gin.H{"error": ce.Error()})
-		return true
-	}
-	dbError(c, err)
-	return true
-}

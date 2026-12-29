@@ -2,10 +2,12 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func GetSupplierMaterials(c *gin.Context) {
@@ -64,11 +66,32 @@ func PostSupplierMaterial(c *gin.Context) {
 		return
 	}
 
-	if result := db.Create(&newItem); result.Error != nil {
-		createError(c, result.Error, "This supplier already has a material with this name and brand")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := refuseDuplicateMaterial(tx, 0, newItem); err != nil {
+			return err
+		}
+		return tx.Create(&newItem).Error
+	})
+	if err != nil {
+		answerSaveError(c, err, materialExistsMsg)
 		return
 	}
 	c.JSON(http.StatusCreated, newItem)
+}
+
+const materialExistsMsg = "This supplier already has a material with this name and brand"
+
+// refuseDuplicateMaterial: one material per name and brand for a supplier,
+// no brand counting as one (see duplicateRow).
+func refuseDuplicateMaterial(tx *gorm.DB, exceptId uint64, m dto.SupplierMaterial) error {
+	dup, err := duplicateRow(tx, &dto.SupplierMaterial{}, exceptId, map[string]any{"supplier_id": m.SupplierId, "name": m.Name}, optional{"brand", m.Brand})
+	if err != nil {
+		return err
+	}
+	if dup {
+		return batchError{http.StatusConflict, materialExistsMsg}
+	}
+	return nil
 }
 
 func UpdateSupplierMaterial(c *gin.Context) {
@@ -119,8 +142,31 @@ func UpdateSupplierMaterial(c *gin.Context) {
 	}
 
 	if len(updates) > 0 {
-		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			cur := existing
+			if err := tx.Where("id = ?", existing.Id).First(&cur).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errChangedElsewhere
+				}
+				return err
+			}
+			_, name := updates["name"]
+			_, brand := updates["brand"]
+			if name || brand {
+				if name {
+					cur.Name = body.Name
+				}
+				if brand {
+					cur.Brand = body.Brand
+				}
+				if err := refuseDuplicateMaterial(tx, cur.Id, cur); err != nil {
+					return err
+				}
+			}
+			return tx.Model(&dto.SupplierMaterial{}).Where("id = ?", cur.Id).Updates(updates).Error
+		})
+		if err != nil {
+			answerSaveError(c, err, materialExistsMsg)
 			return
 		}
 	}

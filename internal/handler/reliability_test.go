@@ -112,3 +112,42 @@ func TestCreateErrorsSayWhatWentWrong(t *testing.T) {
 		t.Errorf("order with a missing client: %d %s, want 400", w.Code, w.Body.String())
 	}
 }
+
+// Two people adding the same client at the same moment make one client:
+// the name check runs in the transaction that adds it, so the second sees
+// the first (there's no unique index on names to catch it).
+func TestSameClientAddedAtOnceIsAddedOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/client", PostClient)
+	r.PATCH("/client/:id", UpdateClient)
+
+	var wg sync.WaitGroup
+	codes := make(chan int, 20)
+	for i := 0; i < 10; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			codes <- callOn(t, r, http.MethodPost, "/client", `{"client_name": "PT KEMBAR RACE"}`).Code
+		}()
+		go func(i int) {
+			defer wg.Done()
+			// Renames racing to the same name as the new ones.
+			renamed := dto.Client{ClientName: fmt.Sprintf("PT RACE TMP %d", i)}
+			Connect().Create(&renamed)
+			codes <- callOn(t, r, http.MethodPatch, fmt.Sprintf("/client/%d", renamed.Id), `{"client_name": "pt kembar race"}`).Code
+		}(i)
+	}
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusCreated && code != http.StatusOK && code != http.StatusConflict {
+			t.Errorf("unexpected status %d", code)
+		}
+	}
+	var names []string
+	Connect().Model(&dto.Client{}).Where("UPPER(client_name) = ?", "PT KEMBAR RACE").Pluck("client_name", &names)
+	if len(names) != 1 {
+		t.Errorf("%d clients named PT KEMBAR RACE: %v", len(names), names)
+	}
+}

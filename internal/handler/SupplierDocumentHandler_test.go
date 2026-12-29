@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/DarrenMannuela/KMA/dto"
@@ -194,5 +196,42 @@ func TestSupplierDocumentUpload(t *testing.T) {
 	var gone dto.SupplierDocument
 	if Connect().Where("id = ?", doc.Id).First(&gone).Error == nil {
 		t.Error("row survived deletion")
+	}
+}
+
+// A catalogue photo is named after the item's own id, however the URL
+// spells it, and a photo swapped for another type replaces the old file.
+func TestClientItemPhotoIsNamedAfterTheItem(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/client-item/:id/photo", UploadClientItemPhoto)
+	client := dto.Client{ClientName: "PHOTO NAME CLIENT"}
+	seed(t, &client)
+	item := dto.ClientItem{ClientId: client.Id, ItemName: "KAOS FOTO"}
+	seed(t, &item)
+	id := itoa(uint(item.Id))
+
+	w := uploadFile(t, r, "/client-item/0"+id+"/photo", "photo", "a.png", testPNG(t))
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", w.Code, w.Body.String())
+	}
+	var got dto.ClientItem
+	json.Unmarshal(w.Body.Bytes(), &got)
+	if got.PhotoPath == nil || !strings.HasPrefix(*got.PhotoPath, "/uploads/client-items/"+id+".png?v=") {
+		t.Fatalf("photo_path: %s", w.Body.String())
+	}
+	png := filepath.Join(clientItemPhotoDir, id+".png")
+	if _, err := os.Stat(png); err != nil {
+		t.Fatalf("photo not saved as %s: %v", png, err)
+	}
+
+	if w := uploadFile(t, r, "/client-item/"+id+"/photo", "photo", "b.jpg", testJPEG(t)); w.Code != http.StatusOK {
+		t.Fatalf("swap: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(clientItemPhotoDir, id+".jpg")); err != nil {
+		t.Fatalf("new photo: %v", err)
+	}
+	if _, err := os.Stat(png); !os.IsNotExist(err) {
+		t.Fatalf("old photo left behind: %v", err)
 	}
 }

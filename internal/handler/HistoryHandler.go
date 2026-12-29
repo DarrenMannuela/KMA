@@ -18,14 +18,15 @@ import (
 
 // ── Change history ──────────────────────────────────────────────────────────
 //
-// Every change to an order (and its items), an invoice or a delivery (and
-// its lines) is written to change_logs in the same transaction as the
-// change itself, so the history never shows a change that didn't happen
+// Every change to an order (and its items), an invoice, a delivery (and its
+// lines), a Kas Bon or a Bukti Kas (see FinanceHistory.go) is written to
+// change_logs in the same transaction as the change itself, so the history never shows a change that didn't happen
 // or misses one that did. GET /history reads it back for one record.
 //
 // Actions: created, updated, renamed, cancelled, reactivated, deleted,
 // restored; line_added, line_changed, line_removed, line_restored (an
-// order's items, a delivery's lines; Subject names the line); photo_added,
+// order's items, a delivery's or Kas Bon's lines; Subject names the line);
+// lines_added (many at once; Subject is how many); photo_added,
 // photo_removed, photo_restored (a delivery's photos); formatted
 // (an invoice's print-page formatting); recalculated (an invoice's sums
 // following its order's items).
@@ -82,6 +83,9 @@ type change struct {
 	action   string
 	subject  string
 	changes  []fieldChange
+	// distinct: other lines of the record can have this subject's name, so
+	// it only follows on from an entry it carries on from.
+	distinct bool
 }
 
 var historyNow = time.Now
@@ -114,6 +118,9 @@ func record(tx *gorm.DB, ch change) error {
 			if err := json.Unmarshal([]byte(last.Changes), &prev); err != nil {
 				prev = nil
 			}
+			if ch.distinct && !follows(prev, ch.changes) {
+				break
+			}
 			merged := mergeChanges(prev, ch.changes)
 			if len(merged) == 0 && fieldActions[ch.action] {
 				return tx.Delete(&last).Error
@@ -138,6 +145,19 @@ func record(tx *gorm.DB, ch change) error {
 		Kind: ch.kind, RecordId: ch.recordId, OrderId: ch.orderId, Action: ch.action, Subject: ch.subject,
 		Changes: string(b), UserId: who.id, UserName: who.name, At: now,
 	}).Error
+}
+
+// follows says whether next starts where prev left off: every field in both
+// is still what prev made it.
+func follows(prev, next []fieldChange) bool {
+	for _, n := range next {
+		for _, p := range prev {
+			if p.Field == n.Field && !bytes.Equal(p.To, n.From) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // mergeChanges folds next into prev: a field in both keeps its first
@@ -301,9 +321,9 @@ func strPtr(s string) *string { return &s }
 
 // ── Reading it back ──
 
-var historyKinds = map[string]bool{"order": true, "invoice": true, "delivery": true}
+var historyKinds = map[string]bool{"order": true, "invoice": true, "delivery": true, "kas_bon": true, "bukti_kas": true}
 
-const badHistoryMsg = "history is for an invoice, delivery or order"
+const badHistoryMsg = "history is for an order, invoice, delivery, kas_bon or bukti_kas"
 
 type historyEntry struct {
 	Id       uint64          `json:"id"`
@@ -317,7 +337,7 @@ type historyEntry struct {
 	At       time.Time       `json:"at"`
 }
 
-// GetHistory answers ?kind=order|invoice|delivery&id=… with the record's
+// GetHistory answers ?kind=order|invoice|delivery|kas_bon|bukti_kas&id=… with the record's
 // changes, newest first: {"entries": [...], "more": bool}. An order's
 // takes in its invoices and deliveries, but not their sums following the
 // items (each item change would bring two of those, burying the change

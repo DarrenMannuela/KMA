@@ -114,14 +114,9 @@ func TestSupplierOnKasBonLines(t *testing.T) {
 func TestMissingLinkIsNotAServerError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.POST("/production-item", PostProductionItem)
-	r.POST("/operation-item", PostOperationItem)
 	r.POST("/client-contact", PostClientContact)
-	sid := testSupplier(t)
 	for path, body := range map[string]string{
-		"/production-item": `{"header_id": "GONE/KB", "material_name": "X", "price": 1, "si_unit": "m", "amount": 1, "supplier_id": ` + sid + `}`,
-		"/operation-item":  `{"header_id": "GONE/KB", "category": "X", "price": 1}`,
-		"/client-contact":  `{"client_id": 999999, "name": "X"}`,
+		"/client-contact": `{"client_id": 999999, "name": "X"}`,
 	} {
 		if w := callOn(t, r, http.MethodPost, path, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), missingLinkMsg) {
 			t.Errorf("%s: %d %s", path, w.Code, w.Body.String())

@@ -322,7 +322,12 @@ func UpdateOrders(c *gin.Context) {
 				return err
 			}
 		}
-		return nil
+		if body.CancelledAt != nil {
+			return nil
+		}
+		// Unpaid again, each is paid if its Bukti Kas lines now cover it
+		// (lines kept while it was cancelled, after a discount, say).
+		return reconcileOrderPayments(tx, newId)
 	})
 	if err != nil {
 		if isUniqueViolation(err) {

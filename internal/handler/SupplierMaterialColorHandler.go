@@ -72,7 +72,7 @@ func PostSupplierMaterialColor(c *gin.Context) {
 	}
 
 	if result := db.Create(&newItem); result.Error != nil {
-		createError(c, result.Error, "This material already has a colour with this code")
+		createError(c, result.Error, colourExistsMsg)
 		return
 	}
 	c.JSON(http.StatusCreated, newItem)
@@ -118,8 +118,9 @@ func UpdateSupplierMaterialColor(c *gin.Context) {
 	}
 
 	if len(updates) > 0 {
+		// A code the material's other colour has is refused by its index.
 		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+			answerSaveError(c, err, colourExistsMsg)
 			return
 		}
 	}
@@ -147,3 +148,5 @@ func DeleteSupplierMaterialColor(c *gin.Context) {
 	}
 	c.Status(http.StatusNoContent)
 }
+
+const colourExistsMsg = "This material already has a colour with this code"

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func getID(c *gin.Context) string {
@@ -188,7 +188,6 @@ func amountError(n int64) string {
 	return ""
 }
 
-// invoiceMoneyError checks an invoice's down payment and discount, when sent.
 // invoiceTypeError is the message for an invoice type other than DP or
 // Pelunasan (a full invoice is a DP of 0), or "".
 func invoiceTypeError(typ string) string {
@@ -198,6 +197,16 @@ func invoiceTypeError(typ string) string {
 	return ""
 }
 
+// invoiceStatusError: an invoice is set unpaid or paid; "cancelled" comes
+// only with its order (UpdateOrders), which is what brings it back too.
+func invoiceStatusError(status string) string {
+	if status != "unpaid" && status != "paid" {
+		return "Invoice status must be unpaid or paid"
+	}
+	return ""
+}
+
+// invoiceMoneyError checks an invoice's down payment and discount, when sent.
 func invoiceMoneyError(downPayment, discount *int64) string {
 	for _, v := range []*int64{downPayment, discount} {
 		if v != nil && (*v < 0 || *v > maxAmount) {
@@ -240,29 +249,42 @@ func patchValueError(model any, updates map[string]interface{}) string {
 	return ""
 }
 
-// refuseLine answers 400 for a line whose numbers are out of range.
-func refuseLine(c *gin.Context, line any) bool {
-	if msg := lineError(line); msg != "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
-		return true
-	}
-	return false
+// optional is a nullable column of a unique index and the value a row would
+// have there.
+type optional struct {
+	col string
+	val *string
 }
 
-// sentColumns lists which of the allowed columns a JSON body sends (its
-// keys are the columns' JSON names). It answers 400 and returns false for
-// a body that isn't a JSON object.
-func sentColumns(c *gin.Context, allowed ...string) ([]string, bool) {
-	var raw map[string]json.RawMessage
-	if err := c.ShouldBindBodyWithJSON(&raw); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
-		return nil, false
+// duplicateRow says whether a row of model other than exceptId has these
+// values, none (NULL) and "" being the same in an optional column. The
+// unique indexes on catalogue rows can't say it when such a column is
+// empty: SQLite lets any number of NULLs into a unique index, so the same
+// design with no size, or material with no brand, went in twice. Run it in
+// the transaction that writes the row, so two saves at once can't both pass.
+func duplicateRow(tx *gorm.DB, model any, exceptId uint64, equal map[string]any, opts ...optional) (bool, error) {
+	q := tx.Model(model).Where("id <> ?", exceptId)
+	for col, v := range equal {
+		q = q.Where(col+" = ?", v)
 	}
-	cols := make([]string, 0, len(allowed))
-	for _, k := range allowed {
-		if _, ok := raw[k]; ok {
-			cols = append(cols, k)
+	for _, o := range opts {
+		v := ""
+		if o.val != nil {
+			v = *o.val
 		}
+		q = q.Where("COALESCE("+o.col+", '') = ?", v)
 	}
-	return cols, true
+	var n int64
+	err := q.Count(&n).Error
+	return n > 0, err
+}
+
+// answerSaveError answers a catalogue save's transaction error: a duplicate
+// the index caught as 409 dupMsg, the rest as answerTxError does.
+func answerSaveError(c *gin.Context, err error, dupMsg string) {
+	if isUniqueViolation(err) {
+		c.JSON(http.StatusConflict, gin.H{"error": dupMsg})
+		return
+	}
+	answerTxError(c, err)
 }

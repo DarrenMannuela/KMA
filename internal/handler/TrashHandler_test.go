@@ -175,3 +175,63 @@ func TestDeleteAndRestore(t *testing.T) {
 		t.Errorf("missing delivery: %d, header %q", w.Code, w.Header().Get(restoreHeader))
 	}
 }
+
+// An invoice put back follows its order as it is now: cancelled since, an
+// unpaid one comes back cancelled; reactivated since, a cancelled one comes
+// back unpaid.
+func TestARestoredInvoiceFollowsItsOrder(t *testing.T) {
+	r := trashRouter()
+	date := time.Date(2092, 5, 1, 0, 0, 0, 0, time.UTC)
+	zero := int64(0)
+	seed(t, &dto.Orders{Id: "T60/KMA/92", Date: date}, &dto.Orders{Id: "T61/KMA/92", Date: date, CancelledAt: &date})
+	seed(t, &dto.Invoice{Id: "T60/INV/92", OrderId: "T60/KMA/92", Type: "dp", DownPayment: &zero, Tanggal: date, Status: "unpaid"},
+		&dto.Invoice{Id: "T61/INV/92", OrderId: "T61/KMA/92", Type: "dp", DownPayment: &zero, Tanggal: date, Status: "cancelled"})
+
+	first := deleteForRestore(t, r, "/invoice/T60/INV/92")
+	second := deleteForRestore(t, r, "/invoice/T61/INV/92")
+	Connect().Model(&dto.Orders{}).Where("id = ?", "T60/KMA/92").Update("cancelled_at", date)
+	Connect().Model(&dto.Orders{}).Where("id = ?", "T61/KMA/92").Update("cancelled_at", nil)
+	restore(t, r, first, http.StatusOK)
+	restore(t, r, second, http.StatusOK)
+
+	if got := invoiceRow(t, "T60/INV/92").Status; got != "cancelled" {
+		t.Errorf("unpaid invoice put back on an order cancelled since: %s", got)
+	}
+	if got := invoiceRow(t, "T61/INV/92").Status; got != "unpaid" {
+		t.Errorf("cancelled invoice put back on an order reactivated since: %s", got)
+	}
+}
+
+// Undo links a Bukti Kas line back to the invoice it paid only if the line
+// isn't on another order now: one moved meanwhile keeps its new order and
+// doesn't pay an invoice of a different one.
+func TestUndoDoesntRelinkALineMovedToAnotherOrder(t *testing.T) {
+	r := trashRouter()
+	date := time.Date(2092, 6, 1, 0, 0, 0, 0, time.UTC)
+	zero := int64(0)
+	inv, order, other := "T62/INV/92", "T62/KMA/92", "T63/KMA/92"
+	seed(t, &dto.Orders{Id: order, Date: date}, &dto.Orders{Id: other, Date: date})
+	seed(t, &dto.Invoice{Id: inv, OrderId: order, Type: "dp", Total: 500, DownPayment: &zero, ArReceivable: 500, Tanggal: date, Status: "paid", PaidDate: &date})
+	seed(t, &dto.BuktiKasHeader{Id: "T62/BK/92", Date: "2092-06-01"})
+	stays := dto.BuktiKasItem{HeaderId: "T62/BK/92", Description: "stays", Price: 500, OrderId: &order, InvoiceId: &inv}
+	moves := dto.BuktiKasItem{HeaderId: "T62/BK/92", Description: "moves", Price: 500, OrderId: &order, InvoiceId: &inv}
+	seed(t, &stays, &moves)
+
+	id := deleteForRestore(t, r, "/invoice/"+inv)
+	Connect().Model(&dto.BuktiKasItem{}).Where("id = ?", moves.Id).Update("order_id", other)
+	restore(t, r, id, http.StatusOK)
+
+	var got dto.BuktiKasItem
+	Connect().First(&got, moves.Id)
+	if got.InvoiceId != nil || orderRef(got.OrderId) != other {
+		t.Errorf("moved line: order %s, invoice %v; want order %s, no invoice", orderRef(got.OrderId), got.InvoiceId, other)
+	}
+	var kept dto.BuktiKasItem
+	Connect().First(&kept, stays.Id)
+	if kept.InvoiceId == nil || *kept.InvoiceId != inv {
+		t.Errorf("line still on the order wasn't linked back: %v", kept.InvoiceId)
+	}
+	if s := invoiceRow(t, inv).Status; s != "paid" {
+		t.Errorf("invoice back with its line: %s", s)
+	}
+}

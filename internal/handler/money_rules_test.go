@@ -116,3 +116,97 @@ func TestAFullInvoiceFollowsTheItems(t *testing.T) {
 		t.Errorf("full invoice: %d/%d/%d/%d, want 1500/0/1500/1400", inv.Total, *inv.DownPayment, inv.Remaining, inv.ArReceivable)
 	}
 }
+
+// A cancelled invoice follows its order, not its Bukti Kas lines. An
+// instalment came in, the order was cancelled, a discount brought the
+// invoice below the instalment, and then any change to that Bukti Kas
+// marked the invoice paid on a cancelled order. It stays cancelled now,
+// and reactivating the order is what makes it paid.
+func TestACancelledInvoiceStaysCancelledUntilReactivated(t *testing.T) {
+	r := workflowRouter()
+	date := time.Date(2093, 7, 1, 0, 0, 0, 0, time.UTC)
+	zero := int64(0)
+	inv := "M75/INV/93"
+	seed(t, &dto.Orders{Id: "M75/KMA/93", Date: date, CancelledAt: &date})
+	seed(t, &dto.Items{OrderId: "M75/KMA/93", ItemName: "KAOS", Amount: 10, Price: 100, SubTotal: 1000})
+	seed(t, &dto.Invoice{Id: inv, OrderId: "M75/KMA/93", Type: "dp", Total: 1000, DownPayment: &zero, Discount: &zero, Remaining: 1000, ArReceivable: 1000, Tanggal: date, Status: "cancelled"})
+	seed(t, &dto.BuktiKasHeader{Id: "M75/BK/93", Date: "2093-07-01"})
+	seed(t, &dto.BuktiKasItem{HeaderId: "M75/BK/93", Description: "instalment", Price: 600, InvoiceId: &inv})
+
+	if w := callOn(t, r, http.MethodPatch, "/invoice/"+inv, `{"discount": 500}`); w.Code != http.StatusOK {
+		t.Fatalf("discount: %d %s", w.Code, w.Body.String())
+	}
+	if w := callOn(t, r, http.MethodPost, "/bukti-kas/batch", `{"header_update": [{"id": "M75/BK/93", "date": "2093-07-02"}]}`); w.Code != http.StatusOK {
+		t.Fatalf("new date: %d %s", w.Code, w.Body.String())
+	}
+	if got := invoiceRow(t, inv); got.Status != "cancelled" || got.PaidDate != nil {
+		t.Fatalf("cancelled invoice after its Bukti Kas changed: %s, paid %v", got.Status, got.PaidDate)
+	}
+
+	if w := callOn(t, r, http.MethodPatch, "/order/M75/KMA/93", `{"cancelled_at": null}`); w.Code != http.StatusOK {
+		t.Fatalf("reactivate: %d %s", w.Code, w.Body.String())
+	}
+	got := invoiceRow(t, inv)
+	if got.Status != "paid" || got.PaidDate == nil || !got.PaidDate.Equal(time.Date(2093, 7, 2, 0, 0, 0, 0, time.UTC)) {
+		t.Errorf("reactivated, its 600 of lines cover the 500 it asks: %s, paid %v", got.Status, got.PaidDate)
+	}
+}
+
+// An invoice moved to another order takes the Bukti Kas lines paying it
+// along: a line's order is its invoice's (checkInvoiceLink), so the cash
+// counts for the order it now pays.
+func TestAnInvoiceMovedToAnotherOrderTakesItsBuktiKasLines(t *testing.T) {
+	r := workflowRouter()
+	date := time.Date(2093, 8, 1, 0, 0, 0, 0, time.UTC)
+	zero := int64(0)
+	inv, from, to := "M76/INV/93", "M76/KMA/93", "M77/KMA/93"
+	seed(t, &dto.Orders{Id: from, Date: date}, &dto.Orders{Id: to, Date: date})
+	seed(t, &dto.Invoice{Id: inv, OrderId: from, Type: "dp", Total: 1000, DownPayment: &zero, Discount: &zero, Remaining: 1000, ArReceivable: 1000, Tanggal: date, Status: "paid", PaidDate: &date})
+	seed(t, &dto.BuktiKasHeader{Id: "M76/BK/93", Date: "2093-08-01"})
+	seed(t, &dto.BuktiKasItem{HeaderId: "M76/BK/93", Description: "paid", Price: 1000, OrderId: &from, InvoiceId: &inv})
+
+	if w := callOn(t, r, http.MethodPatch, "/invoice/"+inv, `{"order_id": "`+to+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("move: %d %s", w.Code, w.Body.String())
+	}
+	var line dto.BuktiKasItem
+	Connect().Where("invoice_id = ?", inv).First(&line)
+	if line.OrderId == nil || *line.OrderId != to {
+		t.Fatalf("line paying the moved invoice is on order %s, want %s", orderRef(line.OrderId), to)
+	}
+	if got := invoiceRow(t, inv); got.Status != "paid" {
+		t.Errorf("moved invoice: %s", got.Status)
+	}
+}
+
+// An invoice is unpaid or paid; "cancelled" comes only with its order. A
+// new one with no status is unpaid.
+func TestInvoiceStatusIsUnpaidOrPaid(t *testing.T) {
+	r := concurrencyRouter()
+	date := time.Date(2093, 9, 1, 0, 0, 0, 0, time.UTC)
+	seed(t, &dto.Orders{Id: "M78/KMA/93", Date: date})
+	body := func(id, typ, status string) string {
+		return `{"id": "` + id + `", "order_id": "M78/KMA/93", "type": "` + typ + `", "kepada_yth": "X", "untuk": "X", "alamat": "X", "tanggal": "2093-09-01T00:00:00Z"` + status + `}`
+	}
+	for _, s := range []string{`, "status": "lunas"`, `, "status": "cancelled"`} {
+		if w := callOn(t, r, http.MethodPost, "/invoice", body("M78/X/93", "dp", s)); w.Code != http.StatusBadRequest {
+			t.Errorf("new invoice%s: %d %s", s, w.Code, w.Body.String())
+		}
+	}
+	if w := callOn(t, r, http.MethodPost, "/invoice", body("M78/DP/93", "dp", "")); w.Code != http.StatusCreated {
+		t.Fatalf("new invoice, no status: %d %s", w.Code, w.Body.String())
+	}
+	if got := invoiceRow(t, "M78/DP/93"); got.Status != "unpaid" {
+		t.Errorf("new invoice with no status: %q, want unpaid", got.Status)
+	}
+	for _, s := range []string{`"PAID"`, `""`, `"cancelled"`} {
+		if w := callOn(t, r, http.MethodPatch, "/invoice/M78/DP/93", `{"status": `+s+`}`); w.Code != http.StatusBadRequest {
+			t.Errorf("status %s: %d %s", s, w.Code, w.Body.String())
+		}
+	}
+	if got := invoiceRow(t, "M78/DP/93"); got.Status != "unpaid" {
+		t.Errorf("after refused edits: %q", got.Status)
+	}
+	if w := callOn(t, r, http.MethodPatch, "/invoice/M78/DP/93", `{"status": "paid", "paid_date": "2093-09-02T00:00:00Z"}`); w.Code != http.StatusOK {
+		t.Errorf("paid: %d %s", w.Code, w.Body.String())
+	}
+}

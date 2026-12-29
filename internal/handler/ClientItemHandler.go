@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 func GetClientItems(c *gin.Context) {
@@ -71,11 +73,33 @@ func PostClientItem(c *gin.Context) {
 	// included.
 	newItem.PhotoPath = nil
 
-	if result := db.Create(&newItem); result.Error != nil {
-		createError(c, result.Error, "This client already has an item with this name and size")
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := refuseDuplicateClientItem(tx, 0, newItem); err != nil {
+			return err
+		}
+		return tx.Create(&newItem).Error
+	})
+	if err != nil {
+		answerSaveError(c, err, clientItemExistsMsg)
 		return
 	}
 	c.JSON(201, newItem)
+}
+
+const clientItemExistsMsg = "This client already has an item with this name and size"
+
+// refuseDuplicateClientItem: one catalogue item per name and size for a
+// client, no size counting as one (see duplicateRow; the catalogue batch
+// matches the same way).
+func refuseDuplicateClientItem(tx *gorm.DB, exceptId uint64, it dto.ClientItem) error {
+	dup, err := duplicateRow(tx, &dto.ClientItem{}, exceptId, map[string]any{"client_id": it.ClientId, "item_name": it.ItemName}, optional{"size", it.Size})
+	if err != nil {
+		return err
+	}
+	if dup {
+		return batchError{http.StatusConflict, clientItemExistsMsg}
+	}
+	return nil
 }
 
 func UpdateClientItem(c *gin.Context) {
@@ -117,8 +141,31 @@ func UpdateClientItem(c *gin.Context) {
 	}
 
 	if len(updates) > 0 {
-		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+		err := db.Transaction(func(tx *gorm.DB) error {
+			cur := existing
+			if err := tx.Where("id = ?", existing.Id).First(&cur).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errChangedElsewhere
+				}
+				return err
+			}
+			_, name := updates["item_name"]
+			_, size := updates["size"]
+			if name || size {
+				if name {
+					cur.ItemName = body.ItemName
+				}
+				if size {
+					cur.Size = body.Size
+				}
+				if err := refuseDuplicateClientItem(tx, cur.Id, cur); err != nil {
+					return err
+				}
+			}
+			return tx.Model(&dto.ClientItem{}).Where("id = ?", cur.Id).Updates(updates).Error
+		})
+		if err != nil {
+			answerSaveError(c, err, clientItemExistsMsg)
 			return
 		}
 	}
@@ -233,16 +280,14 @@ func UploadClientItemPhoto(c *gin.Context) {
 		return
 	}
 
-	filename := fmt.Sprintf("%s%s", id, ext)
+	// Named after the item's own id, not the URL's ("05", "5 " find item 5
+	// too).
+	filename := fmt.Sprintf("%d%s", existing.Id, ext)
 	fullPath := filepath.Join(clientItemPhotoDir, filename)
-
-	// If the item previously had a photo under a DIFFERENT extension
-	// (e.g. swapping a .png for a .jpg), remove the stale file so it
-	// doesn't linger unreferenced on disk.
+	// A copy: the Update below writes the new path through existing's pointer.
+	var oldPhoto string
 	if existing.PhotoPath != nil {
-		if oldFullPath, ok := photoFilePath(*existing.PhotoPath); ok && oldFullPath != fullPath {
-			os.Remove(oldFullPath)
-		}
+		oldPhoto = *existing.PhotoPath
 	}
 
 	if err := c.SaveUploadedFile(file, fullPath); err != nil {
@@ -255,6 +300,12 @@ func UploadClientItemPhoto(c *gin.Context) {
 	if err := db.Model(&existing).Update("photo_path", photoPath).Error; err != nil {
 		dbError(c, err)
 		return
+	}
+
+	// A photo under another name (a .png swapped for a .jpg) is removed
+	// once the new one is saved and recorded, so a failed upload keeps it.
+	if oldFullPath, ok := photoFilePath(oldPhoto); ok && oldFullPath != fullPath {
+		os.Remove(oldFullPath)
 	}
 
 	var updated dto.ClientItem

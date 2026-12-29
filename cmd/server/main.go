@@ -193,45 +193,34 @@ func main() {
 		// delete's 204 carries X-Restore-Id; this puts it all back.
 		v1.POST("/trash/:id/restore", handler.RestoreDeleted)
 
+		// Kas Bon and Bukti Kas: read here, written only through the batches
+		// below, which keep their rules (orders, invoices paid, history) in
+		// one place.
+		//
 		// Finance Header Entry — shared parent for Production and Operation
-		// Kas Bons. Filter by type with ?type=production or ?type=operation.
+		// Kas Bons.
 		v1.GET("/finance-header", handler.GetFinanceHeaders)
 		v1.GET("/finance-header/*id", handler.GetFinanceHeaderByID)
-		v1.POST("/finance-header", handler.PostFinanceHeader)
-		v1.PATCH("/finance-header/*id", handler.UpdateFinanceHeader)
-		v1.DELETE("/finance-header/*id", handler.DeleteFinanceHeader)
 
 		// Production Item Entry — material lines under a production header
 		v1.GET("/production-item", handler.GetProductionItems)
 		v1.GET("/production-item/by-header", handler.GetProductionItemsByHeader)
 		v1.GET("/production-item/grouped", handler.GetProductionItemsGrouped)
-		v1.POST("/production-item", handler.PostProductionItem)
-		v1.PATCH("/production-item/:id", handler.UpdateProductionItem)
-		v1.DELETE("/production-item/:id", handler.DeleteProductionItem)
 
 		// Operation Item Entry — cost lines under an operation header
 		v1.GET("/operation-item", handler.GetOperationItems)
 		v1.GET("/operation-item/by-header", handler.GetOperationItemsByHeader)
 		v1.GET("/operation-item/grouped", handler.GetOperationItemsGrouped)
-		v1.POST("/operation-item", handler.PostOperationItem)
-		v1.PATCH("/operation-item/:id", handler.UpdateOperationItem)
-		v1.DELETE("/operation-item/:id", handler.DeleteOperationItem)
 
 		// Bukti Kas Header Entry — cash RECEIVED, separate from the Kas
 		// Bon headers above (which record cash going out).
 		v1.GET("/bukti-kas-header", handler.GetBuktiKasHeaders)
 		v1.GET("/bukti-kas-header/*id", handler.GetBuktiKasHeaderByID)
-		v1.POST("/bukti-kas-header", handler.PostBuktiKasHeader)
-		v1.PATCH("/bukti-kas-header/*id", handler.UpdateBuktiKasHeader)
-		v1.DELETE("/bukti-kas-header/*id", handler.DeleteBuktiKasHeader)
 
 		// Bukti Kas Item Entry — cash-received lines under a Bukti Kas header
 		v1.GET("/bukti-kas-item", handler.GetBuktiKasItems)
 		v1.GET("/bukti-kas-item/by-header", handler.GetBuktiKasItemsByHeader)
 		v1.GET("/bukti-kas-item/grouped", handler.GetBuktiKasItemsGrouped)
-		v1.POST("/bukti-kas-item", handler.PostBuktiKasItem)
-		v1.PATCH("/bukti-kas-item/:id", handler.UpdateBuktiKasItem)
-		v1.DELETE("/bukti-kas-item/:id", handler.DeleteBuktiKasItem)
 
 		// Kas Bon changes in one transaction (new Kas Bon, paste, import,
 		// bulk edit, undo), monthly budgets and recurring costs. Each call

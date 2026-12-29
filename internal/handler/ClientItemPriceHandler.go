@@ -163,16 +163,15 @@ func UpdateClientItemPrice(c *gin.Context) {
 		var dupe dto.ClientItemPrice
 		err := db.Where("client_item_id = ? AND year = ? AND id != ?", resultItemId, resultYear, existing.Id).First(&dupe).Error
 		if err == nil {
-			c.JSON(http.StatusConflict, gin.H{
-				"error": "This item already has a price recorded for that year — edit that row instead of creating a duplicate",
-			})
+			c.JSON(http.StatusConflict, gin.H{"error": priceYearTakenMsg})
 			return
 		}
 	}
 
 	if len(updates) > 0 {
+		// The index catches one saved for that year since the check above.
 		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			dbError(c, err)
+			answerSaveError(c, err, priceYearTakenMsg)
 			return
 		}
 	}
@@ -200,3 +199,5 @@ func DeleteClientItemPrice(c *gin.Context) {
 	}
 	c.Status(http.StatusNoContent)
 }
+
+const priceYearTakenMsg = "This item already has a price recorded for that year — edit that row instead of creating a duplicate"

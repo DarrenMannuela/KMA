@@ -115,6 +115,12 @@ or `.../by-<parent>` for pre-joined views, `POST`, `PATCH`, `DELETE`.
 `PATCH` handlers only touch fields actually present in the request body,
 so a partial update never zeroes out the rest of the row.
 
+Kas Bon and Bukti Kas (`/finance-header`, `/production-item`,
+`/operation-item`, `/bukti-kas-header`, `/bukti-kas-item`) are read-only
+routes: they're written only through `/finance/batch` and
+`/bukti-kas/batch`, so their rules (real orders and Kas Bons, invoices
+paid, history) live in one place.
+
 - `GET /api/v1/healthz` — unauthenticated, just proves the process is up.
   Deliberately outside the auth boundary: mixing "is the backend alive"
   with "is this caller logged in" is what caused the frontend's health
@@ -208,7 +214,9 @@ so a partial update never zeroes out the rest of the row.
   sets `orders.cancelled_at` / `cancel_reason` and, in the same transaction,
   turns the order's `unpaid` invoices to status `cancelled` (paid ones are
   left alone). `{"cancelled_at": null}` reactivates it: the reason is
-  cleared and its `cancelled` invoices go back to `unpaid`. `POST
+  cleared and its `cancelled` invoices go back to `unpaid` (then `paid` if
+  their Bukti Kas lines already cover them). While cancelled, an invoice
+  stays `cancelled` whatever happens to its lines. `POST
   /api/v1/invoice` for a cancelled order is refused with `409`.
 - Items and invoices stay in line: `POST`/`PATCH`/`DELETE /api/v1/item` recompute
   the order's invoices (total, `down_payment`, `remaining`, `ar_receivable`)
@@ -232,8 +240,9 @@ so a partial update never zeroes out the rest of the row.
   Only an unpaid invoice of the line's order can be linked (the line takes
   the invoice's order). Unlinking, deleting the line or its Bukti Kas makes
   the invoice `unpaid` again, and `PATCH /invoice` can't set it unpaid while
-  a line pays it (`409`). Renaming an invoice moves the link; deleting it
-  clears it. Renaming or deleting an order carries its Bukti Kas lines along
+  a line pays it (`409`). Renaming an invoice moves the link, moving it to
+  another order takes the lines paying it along, and deleting it clears
+  it. Renaming or deleting an order carries its Bukti Kas lines along
   like its Kas Bon lines (and Undo relinks them).
 - `/api/v1/invoice-sheet?invoice_id=…` holds one invoice's item-table
   layout and formatting, shared by everyone: `GET` answers `settings: null`
@@ -284,6 +293,13 @@ so a partial update never zeroes out the rest of the row.
   - `post-month` takes an optional `description` for the new Kas Bon (the
     frontend sends "BIAYA RUTIN DESEMBER 2026" in the app's language);
     without one it stays "RECURRING COSTS 2026-12".
+  - **Editing a cost** (`PATCH`) writes only the `category`,
+    `description`, `price` and `active` sent, in one transaction; a cost
+    deleted meanwhile answers `404` and isn't brought back. `last_posted`
+    is set by `post-month` alone: the editor sends back the copy it
+    loaded, and one loaded before a month was posted set it back, so that
+    month got the cost twice. A price is at most a cost line's
+    (100,000,000,000).
 - **Client names** are tidied on create and update (no spaces around them,
   one space between words: `tidyName`), and a name another client already
   has, ignoring case and spacing, is refused with `409` "This client
@@ -291,7 +307,8 @@ so a partial update never zeroes out the rest of the row.
   client that looked the same everywhere (a browser shows runs of spaces as
   one). There's no unique index on the name (older data may hold
   duplicates, some with extra spaces), so `clientNameTaken` compares the
-  tidied names in Go. A name that's empty once tidied (only spaces, or
+  tidied names in Go, inside the transaction that saves the name: two
+  people adding (or renaming to) the same client at once make one. A name that's empty once tidied (only spaces, or
   none) is refused with `400` "A client needs a name"; it was saved as a
   blank client.
 - `/docs/kma.yaml` + `/swagger/*` — OpenAPI spec and Swagger UI.
@@ -302,15 +319,24 @@ so a partial update never zeroes out the rest of the row.
   gets a new address, so the browser never re-asks for one it has. A
   client-item photo (`POST /client-item/:id/photo`) is checked by what it
   contains, like design photos and catalogue files: a renamed or damaged
-  file is a `400` saying what to do. Deleting an item, design or document
-  removes its file only after its row is gone.
+  file is a `400` saying what to do. The photo is named after the item's
+  id. Deleting an item, design or document removes its file only after its
+  row is gone, and a photo replaced by one of another type (a PNG by a JPG)
+  is removed only once the new one is saved and recorded.
+- **Catalogue rows aren't added twice.** A supplier's material (name and
+  brand) or design (name, placement and size), and a client's catalogue
+  item (name and size), are refused with `409` when one like it is there,
+  on create or rename, an empty field and none (`null`) counting as the
+  same. The unique indexes alone let these in: SQLite lets any number of
+  `NULL`s into a unique index, and the forms send `null` for an empty
+  brand, placement or size. The check runs in the transaction that saves
+  the row (`duplicateRow`).
 - **Errors on create.** A `POST` that collides with an existing number or
   unique name answers `409` (the frontend's "take the next number" retry
   relies on it); one that links to something missing (a deleted client, say)
   answers `400`; anything else is a `500`, logged on the server. Before, every
   failed create read as "already exists". The single-line saves without a
-  duplicate to report (Kas Bon production/operation lines, delivery lines,
-  client contacts) answer the same `400` "It points at a record that no
+  duplicate to report (delivery lines, client contacts) answer the same `400` "It points at a record that no
   longer exists. Refresh the page and try again." for a missing link — a line
   saved under a Kas Bon someone else just deleted, say — instead of a `500`
   (`writeError` in `helper.go`).
@@ -343,9 +369,9 @@ lock from its start and two of them can't both pass a check and then both
 write. `internal/handler/concurrency_test.go` covers these.
 
 - **Updates write only the fields sent.** `PATCH` on an item, delivery,
-  delivery line, Kas Bon production/operation line, order, client and
-  supplier re-reads the row in the transaction and writes just the columns
-  in the request. An item's `sub_total` is worked out in SQL from the row as
+  delivery line, order, client and supplier re-reads the row in the
+  transaction and writes just the columns in the request (as do Kas Bon and
+  Bukti Kas line edits in their batches). An item's `sub_total` is worked out in SQL from the row as
   it is then (`amount * ?` when only the price is sent), so two people
   changing the quantity and the price at once keep both. In
   `/finance/batch` and `/bukti-kas/batch`, `header_update` entries carry
@@ -361,9 +387,11 @@ write. `internal/handler/concurrency_test.go` covers these.
   `Pelunasan` (`400`). A new invoice for an order with items is worked out
   from the items at the moment it's saved (`syncOrderInvoices`), whatever
   totals the request carried.
-- **Invoice status.** Setting a status re-checks a cancelled order inside
-  the transaction, and a paid invoice can't be set unpaid while a Bukti Kas
-  line pays it (`409`). A Bukti Kas line can't be linked to an invoice that
+- **Invoice status.** An invoice is set `unpaid` or `paid` (`400` "Invoice
+  status must be unpaid or paid" otherwise; a new one with none is
+  `unpaid`): `cancelled` comes and goes only with its order. Setting a
+  status re-checks a cancelled order inside the transaction, and a paid
+  invoice can't be set unpaid while a Bukti Kas line pays it (`409`). A Bukti Kas line can't be linked to an invoice that
   other lines already pay in full.
 - **Instalments through Bukti Kas.** Several Bukti Kas lines can pay one
   invoice. After every change to the lines linked to an invoice,
@@ -399,9 +427,12 @@ write. `internal/handler/concurrency_test.go` covers these.
   deliver 60 in all. Lower the quantity." when the order's delivered total
   of that item and size would pass its ordered quantity. It only refuses a
   change that adds to the total, and only for items the order has.
-- **Kas Bon lines name a real order.** A production or operation line
-  created or patched in a batch with an `order_id` that doesn't exist is
-  refused ("Order … doesn't exist") and the batch saves nothing.
+- **Kas Bon lines name a real order and Kas Bon.** A production or
+  operation line created or patched with an `order_id` that doesn't exist
+  is refused (`400` "Order … doesn't exist"), as is one under a Kas Bon
+  that's gone (`400` "Kas Bon … doesn't exist"); the batch then saves
+  nothing. Editing a line someone deleted answers `404` and doesn't bring
+  it back.
 - **Invoice formatting.** `PUT /invoice-sheet` takes an optional `base`:
   the `updated_at` the client last loaded (`null` when nothing was saved
   yet). If the row has changed since, it answers `409` with the message
@@ -444,7 +475,19 @@ write. `internal/handler/concurrency_test.go` covers these.
   drops out, and an edit undone altogether leaves nothing. A renamed record
   takes its history to the new number; a deleted one keeps it, so Undo
   brings it back with its history.
-  `GET /api/v1/history?kind=order|invoice|delivery&id=…` answers
+  **Kas Bon and Bukti Kas** (`kind` `kas_bon`, `bukti_kas`; since 29 Dec
+  2026) are written once at the end of their batch, from its result
+  (`FinanceHistory.go`, tested in `finance_history_test.go`). A new one is
+  one `created`, however many lines it has. After that `line_added` (more
+  than 10 at once: one `lines_added` with the number in `subject`),
+  `line_changed`, `line_removed` and `updated` (date, description); a line
+  moved to another Kas Bon is removed from one and added to the other. One
+  deleted with its last line is a `deleted` with its date, description and
+  total. Suppliers are stored by name, and the amount of a cost or cash
+  line is the field `money`. Two lines of a Kas Bon can have the same name,
+  so an entry folds into the last one only where it carries on from it.
+  Posting a month's recurring costs is a `created` too.
+  `GET /api/v1/history?kind=order|invoice|delivery|kas_bon|bukti_kas&id=…` answers
   `{"entries": [...], "more": bool}`, newest first, 50 at a time
   (`limit` 1–200; `before=<entry id>` for the next page). An order's takes
   in its invoices and deliveries, except `recalculated` (every item change

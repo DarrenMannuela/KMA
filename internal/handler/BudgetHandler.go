@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -128,23 +130,50 @@ func UpdateRecurringCost(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid id"})
 		return
 	}
-	db := Connect()
-	var rc dto.RecurringCost
-	if err := db.Where("id = ?", id).First(&rc).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Recurring cost not found"})
-		return
-	}
-	if err := c.ShouldBindBodyWithJSON(&rc); err != nil {
+	var raw map[string]json.RawMessage
+	if err := c.ShouldBindBodyWithJSON(&raw); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
 	}
-	rc.Id = uint(id)
-	if msg := checkRecurring(&rc); msg != "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": msg})
+	var body dto.RecurringCost
+	if err := c.ShouldBindBodyWithJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid JSON"})
 		return
 	}
-	if err := db.Save(&rc).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Update failed"})
+	var rc dto.RecurringCost
+	err = Connect().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ?", id).First(&rc).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return batchError{http.StatusNotFound, "Recurring cost not found"}
+			}
+			return err
+		}
+		// Only what the editor changes, as sent. last_posted is set by
+		// posting a month alone: the editor sends back the copy it loaded,
+		// and one loaded before a month was posted would set it back, so
+		// that month would get the cost twice.
+		sent := func(k string) bool { _, ok := raw[k]; return ok }
+		if sent("category") {
+			rc.Category = body.Category
+		}
+		if sent("description") {
+			rc.Description = body.Description
+		}
+		if sent("price") {
+			rc.Price = body.Price
+		}
+		if sent("active") {
+			rc.Active = body.Active
+		}
+		if msg := checkRecurring(&rc); msg != "" {
+			return badBatch("%s", msg)
+		}
+		return tx.Model(&dto.RecurringCost{}).Where("id = ?", id).Updates(map[string]any{
+			"category": rc.Category, "description": rc.Description, "price": rc.Price, "active": rc.Active,
+		}).Error
+	})
+	if err != nil {
+		answerTxError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, rc)
@@ -176,6 +205,9 @@ func checkRecurring(rc *dto.RecurringCost) string {
 		return "A recurring cost needs a category"
 	case rc.Price <= 0:
 		return "A recurring cost needs a price"
+	case rc.Price > maxAmount:
+		// It's posted as an operation line, which can't be more.
+		return badAmountMsg
 	case rc.LastPosted != "" && !monthPattern.MatchString(rc.LastPosted):
 		return "last_posted must look like 2026-10"
 	}
@@ -211,7 +243,7 @@ func PostRecurringMonth(c *gin.Context) {
 		return
 	}
 	var posted []dto.OperationItem
-	err := Connect().Transaction(func(tx *gorm.DB) error {
+	err := connectAs(c).Transaction(func(tx *gorm.DB) error {
 		var active []dto.RecurringCost
 		if err := tx.Where("active = ? AND (last_posted = '' OR last_posted IS NULL OR last_posted <= ?)", true, req.Month).
 			Order("category, description").Find(&active).Error; err != nil {
@@ -235,7 +267,9 @@ func PostRecurringMonth(c *gin.Context) {
 			return nil
 		}
 		var n int64
-		tx.Model(&dto.FinanceHeader{}).Where("id = ?", req.HeaderId).Count(&n)
+		if err := tx.Model(&dto.FinanceHeader{}).Where("id = ?", req.HeaderId).Count(&n).Error; err != nil {
+			return err
+		}
 		if n > 0 {
 			return batchError{http.StatusConflict, fmt.Sprintf("Kas Bon %s already exists", req.HeaderId)}
 		}
@@ -245,6 +279,9 @@ func PostRecurringMonth(c *gin.Context) {
 		}
 		h := dto.FinanceHeader{Id: req.HeaderId, Date: req.Date, Description: desc}
 		if err := tx.Create(&h).Error; err != nil {
+			return err
+		}
+		if err := record(tx, change{kind: "kas_bon", recordId: h.Id, action: "created"}); err != nil {
 			return err
 		}
 		for _, rc := range due {

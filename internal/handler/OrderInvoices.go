@@ -260,6 +260,13 @@ func reconcileInvoicePayments(tx *gorm.DB, invoiceIds map[string]bool) error {
 		if err := tx.Where("id = ?", id).First(&inv).Error; err != nil {
 			continue // deleted since: nothing to set
 		}
+		// A cancelled invoice follows its order, not its lines: an
+		// instalment already in, then a discount, then any change to that
+		// Bukti Kas set one paid on a cancelled order. Reactivating the
+		// order re-checks it (UpdateOrders).
+		if inv.Status == "cancelled" {
+			continue
+		}
 		var lines []struct {
 			Date  string
 			Price int64

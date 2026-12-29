@@ -264,3 +264,51 @@ func callOn(t *testing.T, r *gin.Engine, method, path, body string) *httptest.Re
 }
 
 func itoa(id uint) string { return strconv.FormatUint(uint64(id), 10) }
+
+// Editing a recurring cost writes what the editor changes, never the month
+// it was last added (only posting a month sets that): a copy loaded before
+// a month was posted would set it back and the month would get the cost
+// twice. A cost deleted meanwhile isn't brought back, and its price stays
+// within what a cost line can be.
+func TestRecurringCostEditKeepsTheMonthPosted(t *testing.T) {
+	r := financeRouter()
+	r.PATCH("/recurring-cost/:id", UpdateRecurringCost)
+	w := callOn(t, r, http.MethodPost, "/recurring-cost", `{"category": "SEWA", "description": "SEWA GUDANG TEST", "price": 1000, "active": true}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var stale dto.RecurringCost
+	json.Unmarshal(w.Body.Bytes(), &stale)
+	id := itoa(stale.Id)
+
+	if w := callOn(t, r, http.MethodPost, "/recurring-cost/post-month", `{"month": "2095-01", "header_id": "01/KB/95", "date": "2095-01-01"}`); w.Code != http.StatusOK {
+		t.Fatalf("post: %d %s", w.Code, w.Body.String())
+	}
+	stale.Price = 2000
+	body, _ := json.Marshal(stale)
+	if w := callOn(t, r, http.MethodPatch, "/recurring-cost/"+id, string(body)); w.Code != http.StatusOK {
+		t.Fatalf("edit: %d %s", w.Code, w.Body.String())
+	}
+	var now dto.RecurringCost
+	Connect().First(&now, stale.Id)
+	if now.LastPosted != "2095-01" || now.Price != 2000 {
+		t.Fatalf("after an edit from a copy loaded before posting: last posted %q, price %d", now.LastPosted, now.Price)
+	}
+	if w := callOn(t, r, http.MethodPost, "/recurring-cost/post-month", `{"month": "2095-01", "header_id": "02/KB/95", "date": "2095-01-02"}`); w.Code != http.StatusOK {
+		t.Fatalf("post again: %d %s", w.Code, w.Body.String())
+	}
+	if n := count(t, &dto.OperationItem{}, "description = ?", "SEWA GUDANG TEST"); n != 1 {
+		t.Errorf("January has the cost %d times", n)
+	}
+
+	if w := callOn(t, r, http.MethodPatch, "/recurring-cost/"+id, `{"price": 100000000001}`); w.Code != http.StatusBadRequest {
+		t.Errorf("price past a line's limit: %d %s", w.Code, w.Body.String())
+	}
+	Connect().Delete(&dto.RecurringCost{}, stale.Id)
+	if w := callOn(t, r, http.MethodPatch, "/recurring-cost/"+id, `{"price": 3000}`); w.Code != http.StatusNotFound {
+		t.Errorf("edit of a deleted cost: %d %s", w.Code, w.Body.String())
+	}
+	if n := count(t, &dto.RecurringCost{}, "id = ?", stale.Id); n != 0 {
+		t.Error("the deleted cost came back")
+	}
+}

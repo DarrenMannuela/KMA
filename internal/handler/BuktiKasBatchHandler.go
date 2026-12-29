@@ -61,7 +61,12 @@ func PostBuktiKasBatch(c *gin.Context) {
 	}
 
 	res := BuktiKasBatchResult{}
-	err := connectAs(c).Transaction(func(tx *gorm.DB) error { return applyBuktiKasBatch(tx, &b, &res) })
+	err := connectAs(c).Transaction(func(tx *gorm.DB) error {
+		if err := applyBuktiKasBatch(tx, &b, &res); err != nil {
+			return err
+		}
+		return recordBuktiKasBatch(tx, &res)
+	})
 	var be batchError
 	switch {
 	case errors.As(err, &be):

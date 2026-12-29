@@ -23,7 +23,6 @@ func concurrencyRouter() *gin.Engine {
 	r.DELETE("/invoice/*id", DeleteInvoice)
 	r.POST("/delivery-item", PostDeliveryItem)
 	r.PATCH("/delivery-item/:id", UpdateDeliveryItem)
-	r.PATCH("/production-item/:id", UpdateProductionItem)
 	r.POST("/finance/batch", PostFinanceBatch)
 	r.POST("/bukti-kas/batch", PostBuktiKasBatch)
 	r.GET("/invoice-sheet", GetInvoiceSheet)
@@ -129,7 +128,6 @@ func TestDeliveriesStopAtTheOrderedQuantity(t *testing.T) {
 // A Kas Bon line edit writes only what was sent, and never brings back a
 // line someone deleted; a line can't point at an order that isn't there.
 func TestKasBonLineEdits(t *testing.T) {
-	r := concurrencyRouter()
 	sup := testSupplier(t)
 	batch(t, `{"new_headers": [{"id": "05/KB/94", "date": "2094-03-01", "description": "A"}],
 		"production_create": [{"header_id": "05/KB/94", "material_name": "KAIN", "price": 100, "si_unit": "m", "amount": 2, "supplier_id": `+sup+`}]}`, http.StatusOK)
@@ -138,9 +136,7 @@ func TestKasBonLineEdits(t *testing.T) {
 
 	// Someone else changes the price; this edit only renames.
 	Connect().Model(&dto.ProductionItem{}).Where("id = ?", line.Id).Update("price", 250)
-	if w := callOn(t, r, http.MethodPatch, "/production-item/"+itoa(line.Id), `{"material_name": "KAIN 2"}`); w.Code != http.StatusOK {
-		t.Fatalf("rename: %d %s", w.Code, w.Body.String())
-	}
+	batch(t, `{"production_update": [{"id": `+itoa(line.Id)+`, "fields": {"material_name": "KAIN 2"}}]}`, http.StatusOK)
 	var now dto.ProductionItem
 	Connect().First(&now, line.Id)
 	if now.Price != 250 || now.MaterialName != "KAIN 2" {
@@ -159,12 +155,44 @@ func TestKasBonLineEdits(t *testing.T) {
 	batch(t, `{"production_update": [{"id": `+itoa(line.Id)+`, "fields": {"order_id": "NO-SUCH/KMA/94"}}]}`, http.StatusBadRequest)
 
 	Connect().Where("id = ?", line.Id).Delete(&dto.ProductionItem{})
-	if w := callOn(t, r, http.MethodPatch, "/production-item/"+itoa(line.Id), `{"price": 1}`); w.Code != http.StatusNotFound {
-		t.Fatalf("deleted line: %d %s", w.Code, w.Body.String())
-	}
+	batch(t, `{"production_update": [{"id": `+itoa(line.Id)+`, "fields": {"price": 1}}]}`, http.StatusNotFound)
 	if n := count(t, &dto.ProductionItem{}, "id = ?", line.Id); n != 0 {
 		t.Fatal("the deleted line came back")
 	}
+}
+
+// A Kas Bon line, added or edited, can't name an order or a Kas Bon that
+// isn't there (cost lines link an order without a foreign key); no order at
+// all is fine. A refused batch saves nothing.
+func TestKasBonLineNeedsARealOrderAndKasBon(t *testing.T) {
+	sup := testSupplier(t)
+	res := batch(t, `{"new_headers": [{"id": "06/KB/94", "date": "2094-03-01", "description": "A"}],
+		"production_create": [{"header_id": "06/KB/94", "material_name": "KAIN", "price": 100, "si_unit": "m", "amount": 2, "supplier_id": `+sup+`}],
+		"operation_create": [{"header_id": "06/KB/94", "category": "LISTRIK", "description": "PLN", "price": 100}]}`, http.StatusOK)
+	prod, op := itoa(res.Production[0].Id), itoa(res.Operation[0].Id)
+
+	for _, body := range []string{
+		`{"production_create": [{"header_id": "06/KB/94", "material_name": "KAIN", "price": 100, "si_unit": "m", "amount": 1, "supplier_id": ` + sup + `, "order_id": "NO-SUCH/KMA/94"}]}`,
+		`{"operation_create": [{"header_id": "06/KB/94", "category": "LISTRIK", "description": "PLN", "price": 100, "order_id": "NO-SUCH/KMA/94"}]}`,
+		`{"production_update": [{"id": ` + prod + `, "fields": {"order_id": "NO-SUCH/KMA/94"}}]}`,
+		`{"operation_update": [{"id": ` + op + `, "fields": {"order_id": "NO-SUCH/KMA/94"}}]}`,
+		`{"production_create": [{"header_id": "GONE/KB/94", "material_name": "X", "price": 1, "si_unit": "m", "amount": 1, "supplier_id": ` + sup + `}]}`,
+		`{"operation_create": [{"header_id": "GONE/KB/94", "category": "X", "price": 1}]}`,
+	} {
+		w := callOn(t, financeRouter(), http.MethodPost, "/finance/batch", body)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "doesn't exist") {
+			t.Errorf("%s: %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	if prodN, opN := countLines("06/KB/94"); prodN != 1 || opN != 1 {
+		t.Fatalf("a refused line was saved: %d production, %d operation", prodN, opN)
+	}
+	if n := count(t, &dto.ProductionItem{}, "order_id = ?", "NO-SUCH/KMA/94") + count(t, &dto.OperationItem{}, "order_id = ?", "NO-SUCH/KMA/94"); n != 0 {
+		t.Fatal("a refused edit was saved")
+	}
+
+	batch(t, `{"production_update": [{"id": `+prod+`, "fields": {"order_id": null}}],
+		"operation_update": [{"id": `+op+`, "fields": {"order_id": null}}]}`, http.StatusOK)
 }
 
 // A layout save based on an older version is refused with the current one.

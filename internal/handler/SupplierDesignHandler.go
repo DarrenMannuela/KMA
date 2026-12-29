@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/DarrenMannuela/KMA/dto"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const supplierDesignDir = "./uploads/supplier-designs"
@@ -61,11 +63,33 @@ func PostSupplierDesign(c *gin.Context) {
 	}
 	// The photo goes up separately (POST /supplier-design/:id/photo).
 	item.PhotoPath = nil
-	if err := db.Create(&item).Error; err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": "This supplier already has a design with this name, placement and size"})
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := refuseDuplicateDesign(tx, 0, item); err != nil {
+			return err
+		}
+		return tx.Create(&item).Error
+	})
+	if err != nil {
+		answerSaveError(c, err, designExistsMsg)
 		return
 	}
 	c.JSON(http.StatusCreated, item)
+}
+
+const designExistsMsg = "This supplier already has a design with this name, placement and size"
+
+// refuseDuplicateDesign: one design per name, placement and size for a
+// supplier, none of either counting as one (see duplicateRow).
+func refuseDuplicateDesign(tx *gorm.DB, exceptId uint64, d dto.SupplierDesign) error {
+	dup, err := duplicateRow(tx, &dto.SupplierDesign{}, exceptId, map[string]any{"supplier_id": d.SupplierId, "name": d.Name},
+		optional{"placement", d.Placement}, optional{"size", d.Size})
+	if err != nil {
+		return err
+	}
+	if dup {
+		return batchError{http.StatusConflict, designExistsMsg}
+	}
+	return nil
 }
 
 func UpdateSupplierDesign(c *gin.Context) {
@@ -109,13 +133,43 @@ func UpdateSupplierDesign(c *gin.Context) {
 		updates["notes"] = body.Notes
 	}
 	if len(updates) > 0 {
-		if err := db.Model(&existing).Updates(updates).Error; err != nil {
-			c.JSON(http.StatusConflict, gin.H{"error": "This supplier already has a design with this name, placement and size"})
+		err := db.Transaction(func(tx *gorm.DB) error {
+			cur := existing
+			if err := tx.Where("id = ?", existing.Id).First(&cur).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errChangedElsewhere
+				}
+				return err
+			}
+			_, name := updates["name"]
+			_, placement := updates["placement"]
+			_, size := updates["size"]
+			if name || placement || size {
+				if name {
+					cur.Name = updates["name"].(string)
+				}
+				if placement {
+					cur.Placement = body.Placement
+				}
+				if size {
+					cur.Size = body.Size
+				}
+				if err := refuseDuplicateDesign(tx, cur.Id, cur); err != nil {
+					return err
+				}
+			}
+			return tx.Model(&dto.SupplierDesign{}).Where("id = ?", cur.Id).Updates(updates).Error
+		})
+		if err != nil {
+			answerSaveError(c, err, designExistsMsg)
 			return
 		}
 	}
 	var updated dto.SupplierDesign
-	db.Where("id = ?", id).First(&updated)
+	if err := db.Where("id = ?", id).First(&updated).Error; err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": changedElsewhereMsg})
+		return
+	}
 	c.JSON(http.StatusOK, updated)
 }
 
@@ -167,10 +221,10 @@ func UploadSupplierDesignPhoto(c *gin.Context) {
 	}
 	filename := fmt.Sprintf("%d%s", existing.Id, ext)
 	fullPath := filepath.Join(supplierDesignDir, filename)
+	// A copy: the Update below writes the new path through existing's pointer.
+	var oldPhoto string
 	if existing.PhotoPath != nil {
-		if old, ok := designPhotoFile(*existing.PhotoPath); ok && old != fullPath {
-			os.Remove(old)
-		}
+		oldPhoto = *existing.PhotoPath
 	}
 	if err := c.SaveUploadedFile(file, fullPath); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save photo"})
@@ -181,6 +235,11 @@ func UploadSupplierDesignPhoto(c *gin.Context) {
 	if err := db.Model(&existing).Update("photo_path", photoPath).Error; err != nil {
 		dbError(c, err)
 		return
+	}
+	// The old photo under another name goes once the new one is recorded,
+	// so a failed upload keeps it.
+	if old, ok := designPhotoFile(oldPhoto); ok && old != fullPath {
+		os.Remove(old)
 	}
 	existing.PhotoPath = &photoPath
 	c.JSON(http.StatusOK, existing)

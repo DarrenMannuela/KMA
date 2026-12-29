@@ -120,7 +120,12 @@ func PostFinanceBatch(c *gin.Context) {
 	}
 
 	res := FinanceBatchResult{}
-	err := Connect().Transaction(func(tx *gorm.DB) error { return applyBatch(tx, &b, &res) })
+	err := connectAs(c).Transaction(func(tx *gorm.DB) error {
+		if err := applyBatch(tx, &b, &res); err != nil {
+			return err
+		}
+		return recordFinanceBatch(tx, &res)
+	})
 	var be batchError
 	switch {
 	case errors.As(err, &be):

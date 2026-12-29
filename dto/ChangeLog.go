@@ -2,9 +2,9 @@ package dto
 
 import "time"
 
-// One change to an order, invoice or delivery: who made it, when, and what
-// it changed. The order, invoice and delivery pages show these as their
-// history ("Andi changed the quantity of Kaos L from 50 to 60, 14:32").
+// One change to an order, invoice, delivery, Kas Bon or Bukti Kas: who made
+// it, when, and what it changed. Their pages show these as their history
+// ("Andi changed the quantity of Kaos L from 50 to 60, 14:32").
 //
 // Kind and RecordId are the record the change belongs to; OrderId is the
 // order it falls under (an order's own id, or the order of an invoice or
