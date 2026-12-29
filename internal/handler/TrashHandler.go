@@ -37,6 +37,7 @@ type orderSnapshot struct {
 
 	DeliveryPhotos []dto.DeliveryPhoto `json:"delivery_photos,omitempty"` // of its deliveries; the files stay on disk
 	QuotationLinks []string            `json:"quotation_links,omitempty"` // the quotation it came from, waiting again meanwhile
+	ReminderLinks  []uint64            `json:"reminder_links,omitempty"`  // reminders about it, which stay without it
 }
 
 type invoiceSnapshot struct {
@@ -209,6 +210,9 @@ func snapshotOrder(tx *gorm.DB, id string) (orderSnapshot, error) {
 		return s, err
 	}
 	if err := tx.Model(&dto.Quotation{}).Where("order_id = ?", id).Pluck("id", &s.QuotationLinks).Error; err != nil {
+		return s, err
+	}
+	if err := tx.Model(&dto.Reminder{}).Where("order_id = ?", id).Pluck("id", &s.ReminderLinks).Error; err != nil {
 		return s, err
 	}
 	err := tx.Model(&dto.BuktiKasItem{}).Where("order_id = ?", id).Pluck("id", &s.BuktiKasLinks).Error
@@ -514,6 +518,11 @@ func restoreOrder(tx *gorm.DB, s orderSnapshot) error {
 			return err
 		}
 	}
+	if len(s.ReminderLinks) > 0 {
+		if err := tx.Model(&dto.Reminder{}).Where("id IN ? AND order_id IS NULL", s.ReminderLinks).Update("order_id", s.Order.Id).Error; err != nil {
+			return err
+		}
+	}
 	// Its quotation too, unless that became another order meanwhile.
 	if len(s.QuotationLinks) > 0 {
 		if err := tx.Model(&dto.Quotation{}).Where("id IN ? AND order_id IS NULL", s.QuotationLinks).
@@ -733,6 +742,12 @@ func restoreRecord(tx *gorm.DB, rec dto.DeletedRecord) error {
 			return err
 		}
 		return restoreQuotation(tx, q)
+	case "reminder":
+		var r dto.Reminder
+		if err := unmarshal(&r); err != nil {
+			return err
+		}
+		return restoreReminder(tx, r)
 	case "client":
 		var s clientSnapshot
 		if err := unmarshal(&s); err != nil {

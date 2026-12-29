@@ -3,7 +3,7 @@ package dto
 import "time"
 
 // A deleted order, invoice, delivery (or one line or photo of it), quotation,
-// client or supplier, kept with
+// reminder, client or supplier, kept with
 // everything its delete took along (an order's items, invoices and
 // deliveries; a client's contacts and catalogue…) so the frontend's Undo can
 // put it all back in one step. Rows older than trashKeep are removed.

@@ -130,6 +130,12 @@ func main() {
 		v1.PATCH("/quotation/*id", handler.UpdateQuotation)
 		v1.DELETE("/quotation/*id", handler.DeleteQuotation)
 
+		// Reminders: what to follow up, on the dashboard (see ReminderHandler.go).
+		v1.GET("/reminder", handler.GetReminders)
+		v1.POST("/reminder", handler.PostReminder)
+		v1.PATCH("/reminder/:id", handler.UpdateReminder)
+		v1.DELETE("/reminder/:id", handler.DeleteReminder)
+
 		// Supplier Entry
 		v1.GET("/supplier", handler.GetSupplier)
 		v1.POST("/supplier", handler.PostSupplier)
@@ -189,7 +195,7 @@ func main() {
 		v1.POST("/supplier/:id/document", handler.UploadSupplierDocument)
 		v1.DELETE("/supplier-document/:id", handler.DeleteSupplierDocument)
 
-		// Undo for a deleted order, invoice, delivery, client or supplier: the
+		// Undo for a deleted order, invoice, delivery, client, supplier or reminder: the
 		// delete's 204 carries X-Restore-Id; this puts it all back.
 		v1.POST("/trash/:id/restore", handler.RestoreDeleted)
 

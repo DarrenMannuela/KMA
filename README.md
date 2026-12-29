@@ -37,7 +37,7 @@ database), `uploads/` (client-item photos), `backups/`, and `.env`.
 
 ## Data model
 
-Twenty-four entities, each with its own handler file in `internal/handler/`:
+Twenty-five entities, each with its own handler file in `internal/handler/`:
 
 - **Orders → Items → Invoice** — an order carries line items and gets
   invoiced (dp/pelunasan split, tracked via `Invoice.Type`).
@@ -57,6 +57,10 @@ Twenty-four entities, each with its own handler file in `internal/handler/`:
   Production quantities are decimals (2.5 meters).
 - **Budget** (a monthly limit per scope and category) and
   **RecurringCost** (rent, salaries… posted once a month as one Kas Bon).
+- **Reminder** — something to follow up, written by hand on the dashboard: a
+  text, a day if it has one (`due`), the order it's about if any (`order_id`,
+  cleared when that order is deleted), who wrote it, and who ticked it off
+  and when.
 - **BuktiKasHeader → BuktiKasItem** — cash received, line by line; a line
   can point at the order it was for.
 - **Supplier → SupplierMaterial → SupplierMaterialColor**, and
@@ -64,7 +68,7 @@ Twenty-four entities, each with its own handler file in `internal/handler/`:
   (with a current price) and each material's colours, plus its catalogue
   or price-list files (PDF or photos), all cascade-deleted with it.
 - **DeletedRecord** — what a delete of an order, invoice, delivery, delivery
-  line, delivery photo, quotation, client or supplier removed, kept 30 days so Undo can put it back (see
+  line, delivery photo, quotation, client, supplier or reminder removed, kept 30 days so Undo can put it back (see
   `TrashHandler.go`).
 
 Most `id` columns are client-chosen sequential strings (e.g.
@@ -263,11 +267,11 @@ paid, history) live in one place.
   limits each value), and `DELETE /print-layout/:type` goes back to the
   document's built-in layout. Stored in `print_layouts`.
 - Deleting an order, invoice, delivery, delivery line, delivery photo,
-  quotation, client or supplier still answers `204`, now with an `X-Restore-Id` header (the frontend's
+  quotation, client, supplier or reminder still answers `204`, now with an `X-Restore-Id` header (the frontend's
   delete toast offers Undo whenever it's there, so a deleted DO/SJ line now
   gets Undo with no frontend change). `POST /api/v1/trash/:id/restore`
   puts the record back with everything the delete took along (an order's
-  items, invoices and deliveries, and its Kas Bon links; a client's contacts
+  items, invoices and deliveries, and its Kas Bon and reminder links; a client's contacts
   and catalogue, and the orders and deliveries it was linked to) in one
   transaction. It answers `409` when something with the same number was
   added since, or an invoice's order (a delivery line's delivery) is gone,
@@ -281,6 +285,20 @@ paid, history) live in one place.
   quantity of 1 to 1,000,000 (`400`), and no new line on the delivery of a
   cancelled order (`409`, as for new deliveries; existing lines can still be
   edited and deleted).
+- **Reminders** (`/api/v1/reminder`, `ReminderHandler.go`). What: the team's
+  list of things to follow up, one list for everyone. How:
+  - `GET` lists what's still to do, soonest first (those without a day last),
+    then what was ticked off in the last 30 days, latest first. Older ones
+    stay in the table, unlisted.
+  - `POST` takes `text` (required, up to 300 characters), `due`
+    (`"2026-12-31"` or null) and `order_id` (or null). Who wrote it and when
+    come from the session, never from the request. An order that doesn't
+    exist is refused.
+  - `PATCH /:id` changes only the fields sent. `{"done": true}` ticks it off
+    with the time and the account; `false` puts it back. When two people tick
+    the same one, the first is kept.
+  - `DELETE /:id` goes through the 30-day bin like the others. Restored after
+    its order was deleted, it comes back without the order.
 - `GET/PUT /api/v1/budget`, `/api/v1/recurring-cost` (CRUD) and
   `POST /api/v1/recurring-cost/post-month` (adds the month's Kas Bon;
   posting a month twice adds nothing).

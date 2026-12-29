@@ -112,6 +112,10 @@ func AutoMigrate() error {
 	if err := db.AutoMigrate(&dto.Budget{}, &dto.RecurringCost{}, &dto.DeletedRecord{}, &dto.PrintLayout{}, &dto.InvoiceSheet{}, &dto.ChangeLog{}); err != nil {
 		return err
 	}
+	// After Orders, which a reminder can point at.
+	if err := db.AutoMigrate(&dto.Reminder{}); err != nil {
+		return err
+	}
 	// Formatting whose invoice is gone (deleted or renamed before sheets
 	// followed their invoice) would never be read again.
 	return db.Exec("DELETE FROM invoice_sheets WHERE invoice_id NOT IN (SELECT id FROM invoices)").Error
