@@ -26,6 +26,8 @@ backup/                   backup.sh + crontab for the backup container,
                            restore.sh to put a backup back, and the
                            Dockerfile of the small image (sqlite3, cron)
                            the backup and sqlite-db containers run on
+arsip/                     (made by the server) each finished year as Excel,
+                           CSV and a database, see Yearly files
 update.sh                 back up, then rebuild and restart this stack
 Dockerfile                two-stage build (CGO needed for mattn/go-sqlite3)
 docker-compose.yaml       sqlite-db + backend + backup, on kma_network
@@ -33,7 +35,8 @@ docker-compose.yaml       sqlite-db + backend + backup, on kma_network
 ```
 
 Not in the repository (git-ignored, customer data): `db_data/` (the
-database), `uploads/` (client-item photos), `backups/`, and `.env`.
+database), `uploads/` (client-item photos), `backups/`, `arsip/` (the
+yearly files), and `.env`.
 
 ## Data model
 
@@ -1039,6 +1042,63 @@ Things preserved in that container's setup, in case they regress:
   empty file the sqlite container made, and that used to be logged as a
   failed backup and kept as a `.bad` file (found setting up a server, 24
   Dec 2026).
+
+## Yearly files
+
+**What.** When a year is over, its records are written to a folder of
+their own, `arsip/<year>/`: one file per kind of record, as Excel and as
+CSV, and a copy of the whole database. Every name says its year, so a file
+sent to the bookkeeper still says what it is:
+
+```
+arsip/2026/Excel/KMA-2026-Pesanan.xlsx       orders
+                 KMA-2026-Isi-Pesanan.xlsx   their items
+                 KMA-2026-Invoice.xlsx
+                 KMA-2026-Pengiriman.xlsx    DO and Surat Jalan, a row per line
+                 KMA-2026-Produksi.xlsx      Kas Bon lines: materials
+                 KMA-2026-Operasional.xlsx   Kas Bon lines: running costs
+                 KMA-2026-Bukti-Kas.xlsx     cash received
+                 KMA-2026-Penawaran.xlsx     quotations
+arsip/2026/CSV/KMA-2026-….csv                the same eight
+arsip/2026/KMA-2026-Database.sqlite          everything, as it was then
+```
+
+In Excel the dates and amounts are real ones (they sort, filter and add
+up), and Invoice, Produksi, Operasional and Bukti Kas end in a total. A
+cancelled invoice is listed as "Batal" with nothing asked for, so that
+total is what the app's Keuangan page shows as Ditagihkan.
+
+**How.** Nothing to do: the server makes them in the first hour of the new
+year, or when it's next on. Open the folder in Finder, or in iCloud Drive
+→ KMA-Backups → kma → arsip, where the backup puts a second copy once a
+day. Work on a copy of a file: the ones in the folder can be replaced.
+
+- **January.** December's Kas Bons and payments are often entered late, so
+  through January last year's files are made again on a day after something
+  in them changed. From 1 February they stay as they are. To have them made
+  once more, delete the year's folder and restart the backend
+  (`docker compose restart backend`).
+- **Which year.** The record's own date, as the day it is in Jakarta: a day
+  is stored as the moment it starts there, so 1 January 2027 reads
+  `2026-12-31 17:00` in the database. An item goes with its order.
+- **They outlast a lost database.** If the database suddenly has less than
+  half of a year's lines, its files are left alone and the log says so.
+- **The live database keeps every year.** Nothing is moved out of it: an
+  unpaid invoice or an unfinished order carries on into the new year, and
+  the app shows any year with the switch on its lists. The yearly database
+  is there to look back at, and the sqlite container has the folder mounted
+  read-only for that:
+
+  ```bash
+  docker exec -it kma_sqlite_server sqlite3 -readonly /arsip/2026/KMA-2026-Database.sqlite
+  ```
+- **Private.** They hold clients' names, addresses and prices, so git and
+  the image build leave the folder out, and `server/deploy.sh` never sends
+  it. Moving to another server: that server makes its own from the moved
+  database; copy `arsip/` over by hand to keep the old ones exactly.
+
+Code: `internal/handler/YearFiles.go` (what goes in, and when) and
+`xlsx.go` (the Excel files).
 
 ## Watchdog
 

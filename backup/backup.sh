@@ -113,6 +113,13 @@ if [ -n "${BACKUP_COPY:-}" ] && [ -d /backups-copy ]; then
     cp "$photos" /backups-copy/
   fi
   prune /backups-copy "${BACKUP_PREFIX}-[0-9]*.sqlite.gz" "$COPY_KEEP"
+  # The yearly files too (only the KMA stack has them), what's newer only.
+  for year in /arsip/[0-9]*; do
+    if [ -d "$year" ]; then
+      mkdir -p /backups-copy/arsip
+      cp -Ru "$year" /backups-copy/arsip/
+    fi
+  done
   prune /backups-copy "${BACKUP_PREFIX}-uploads-[0-9]*.tar.gz"
   log "copied to the second backup folder"
 fi

@@ -36,6 +36,9 @@ func main() {
 	go handler.KeepOptimized(stopOptimizing)
 	// Photos of deliveries deleted too long ago to put back.
 	go handler.SweepDeliveryPhotos()
+	// Last year's records as Excel, CSV and a database of their own.
+	stopYearFiles := make(chan struct{})
+	go handler.KeepYearFiles(stopYearFiles)
 
 	r := gin.Default()
 	// The largest thing anyone sends is a 20MB catalogue PDF (nginx allows
@@ -337,6 +340,7 @@ func main() {
 		log.Printf("Stopped before every request finished: %v", err)
 	}
 	close(stopOptimizing)
+	close(stopYearFiles)
 	handler.Optimize(false) // SQLite's advice: once more before closing
 	if sqlDB, err := handler.Connect().DB(); err == nil {
 		if err := sqlDB.Close(); err != nil {

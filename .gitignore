@@ -1,10 +1,11 @@
 # ── Customer data — never in the repository ──────────────────────────
-# The database, its backups and the uploaded client-item photos. The
+# The database, its backups, the yearly files and the uploaded photos. The
 # repository is public: anything committed here can be read by anyone,
 # and stays in its history even after it's deleted.
 /db_data
 /backups
 /uploads
+/arsip
 *.sqlite
 *.sqlite3
 *.sqlite-*

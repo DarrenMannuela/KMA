@@ -20,6 +20,9 @@ services:
     init: true
     volumes:
       - ./db_data:/db
+      # Past years' databases, to look at (read-only):
+      # docker exec -it kma_sqlite_server sqlite3 -readonly /arsip/2026/KMA-2026-Database.sqlite
+      - ./arsip:/arsip:ro
     working_dir: /db
     stdin_open: true
     tty: true
@@ -46,6 +49,8 @@ services:
       # only, where the next rebuild would have deleted them; here they
       # live in ./uploads next to the database, and the backup takes them.
       - ./uploads:/app/uploads
+      # Each finished year as Excel, CSV and a database (YearFiles.go).
+      - ./arsip:/app/arsip
     depends_on:
       - sqlite-db
     env_file:
@@ -87,6 +92,7 @@ services:
       # the backend was down.
       - ./db_data:/db
       - ./uploads:/uploads:ro
+      - ./arsip:/arsip:ro
       - ./backups:/backups
       # A second copy of every backup, off this disk if you can: set
       # BACKUP_COPY_DIR in .env to an external drive or a synced folder

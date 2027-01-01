@@ -6,7 +6,7 @@
 #   ./server/deploy.sh you@server            to /opt/kma on the server
 #   ./server/deploy.sh you@server:/srv/kma   somewhere else
 #
-# Only code travels: never the data (db_data, uploads, the backups), the
+# Only code travels: never the data (db_data, uploads, the backups, the yearly files), the
 # .env files, node_modules or .git; whatever each repository's .gitignore
 # leaves out stays out. Uncommitted changes go too, so the server runs
 # exactly what you tested here. (Or commit, push, and run
@@ -38,7 +38,7 @@ for repo in KMA KMA-Auth KMA-Frontend; do
     --include=.env.example \
     --filter=':- .gitignore' \
     --exclude=.git --exclude=.env --exclude='.env.*' \
-    --exclude=/db_data --exclude=/uploads --exclude=/backups \
+    --exclude=/db_data --exclude=/uploads --exclude=/backups --exclude=/arsip \
     --exclude=/auth_db_data --exclude=/auth_backups \
     --exclude='*.sqlite' --exclude='*.sqlite-*' --exclude=node_modules --exclude=/dist \
     --exclude=.DS_Store --exclude=.claude --exclude='*.log' \

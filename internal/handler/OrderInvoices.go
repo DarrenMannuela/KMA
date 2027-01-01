@@ -242,6 +242,14 @@ func invoiceDue(inv dto.Invoice) int64 {
 	if inv.Type == "dp" && inv.DownPayment != nil && *inv.DownPayment > 0 {
 		return *inv.DownPayment
 	}
+	if inv.ArReceivable == 0 {
+		// Saved before ar_receivable was kept: 0 there, whatever is left.
+		discount := int64(0)
+		if inv.Discount != nil {
+			discount = *inv.Discount
+		}
+		return max(0, inv.Remaining-discount)
+	}
 	return inv.ArReceivable
 }
 
